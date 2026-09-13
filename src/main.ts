@@ -14,6 +14,11 @@ import { Request, Response } from 'express';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    // Stripe signs the webhook body byte-for-byte, so `constructEvent` needs
+    // the untouched bytes rather than the re-serialized object the JSON parser
+    // produces. Without this, `req.rawBody` is undefined and every webhook is
+    // rejected before it reaches the handler.
+    rawBody: true,
     logger: WinstonModule.createLogger({
       level: process.env.NODE_ENV === 'production' ? 'info' : 'debug',
 

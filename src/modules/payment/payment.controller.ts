@@ -7,6 +7,9 @@ import {
   Get,
   Param,
   Headers,
+  BadRequestException,
+  InternalServerErrorException,
+  Logger,
 } from '@nestjs/common';
 import { PaymentService } from './payment.service';
 import { StripeService } from './stripe.service';
@@ -20,6 +23,8 @@ import { Request } from 'express';
 
 @Controller('payments')
 export class PaymentController {
+  private readonly logger = new Logger(PaymentController.name);
+
   constructor(
     private readonly paymentService: PaymentService,
     private readonly stripeService: StripeService,
@@ -53,24 +58,50 @@ export class PaymentController {
     return { success: true, data: result };
   }
 
+  /**
+   * Stripe's delivery contract is the status code: any 2xx means "handled, do
+   * not send this again". So every failure here has to answer with a non-2xx,
+   * or Stripe drops the event permanently and reports the delivery as a
+   * success — a payment taken with nothing recorded against it, and no retry
+   * and no failed-delivery alert to show for it.
+   */
   @Post('webhook')
   async handleWebhook(
     @Req() req: any,
     @Headers('stripe-signature') signature: string,
   ) {
     if (!req.rawBody) {
-      return { received: false, error: 'Raw body not available' };
-    }
-    try {
-      const event = this.stripeService.constructWebhookEvent(
-        req.rawBody,
-        signature,
+      // Only reachable if `rawBody` is turned off in the bootstrap; a
+      // configuration fault rather than anything Stripe can fix by retrying.
+      this.logger.error(
+        'Stripe webhook received without a raw body — check that NestFactory.create is passed rawBody: true.',
       );
+      throw new InternalServerErrorException('Raw body not available');
+    }
+
+    // `constructWebhookEvent` is typed `any` in StripeService; kept consistent.
+    let event: any;
+    try {
+      event = this.stripeService.constructWebhookEvent(req.rawBody, signature);
+    } catch (err) {
+      // A bad signature is never worth retrying: the payload is unverified and
+      // may not be from Stripe at all.
+      this.logger.warn(
+        `Stripe webhook signature verification failed: ${(err as Error).message}`,
+      );
+      throw new BadRequestException('Invalid Stripe signature');
+    }
+
+    try {
       await this.paymentService.handleWebhookEvent(event);
       return { received: true };
     } catch (err) {
-      const error = err as Error;
-      return { received: false, error: error.message };
+      // The signature was good, so this is our own failure — a 500 asks Stripe
+      // to deliver it again rather than losing a real payment.
+      this.logger.error(
+        `Failed to handle Stripe webhook ${event?.type ?? 'unknown'}: ${(err as Error).message}`,
+      );
+      throw new InternalServerErrorException('Webhook handling failed');
     }
   }
 
