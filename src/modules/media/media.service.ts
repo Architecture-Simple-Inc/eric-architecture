@@ -91,8 +91,20 @@ export class MediaService {
 
     const folder = `architecture-simple/media/${media.contentType.toLowerCase()}/${media.slug || media.id}`;
 
+    // Where this batch starts in the gallery. Every asset used to be created
+    // with the default order of 0, which made the `orderBy: { order: 'asc' }`
+    // on every read a no-op — the galleries were really showing whatever order
+    // the database happened to return, and nothing could change it. New uploads
+    // append after what is already there rather than claiming a position ahead
+    // of it.
+    const highest = await this.prisma.mediaAsset.aggregate({
+      where: { mediaContentId: mediaId },
+      _max: { order: true },
+    });
+    const firstOrder = (highest._max.order ?? -1) + 1;
+
     const uploadedAssets = await Promise.all(
-      files.map(async (file) => {
+      files.map(async (file, index) => {
         const result = await this.cloudinary.upload(file, folder);
 
         const assetType = this.determineAssetType(file.mimetype);
@@ -102,6 +114,7 @@ export class MediaService {
             mediaContentId: mediaId,
             uploadedById,
             type: assetType,
+            order: firstOrder + index,
             title: file.originalname,
             originalUrl: result.url,
             cdnUrl: result.url,
@@ -134,6 +147,82 @@ export class MediaService {
       count: uploadedAssets.length,
       assets: uploadedAssets,
     };
+  }
+
+  /**
+   * Set the gallery order for a piece of media.
+   *
+   * `assetIds` is the whole gallery in the order it should read, first to last.
+   * Position in that array becomes `order`, which is what every read of this
+   * media already sorts by — so the first id here is the image that leads the
+   * card in a listing and opens the detail page.
+   *
+   * Written in one transaction: a half-applied reorder would leave two assets
+   * claiming the same position, and the gallery would settle it arbitrarily.
+   */
+  async reorderAssets(
+    mediaId: string,
+    assetIds: string[],
+    userId: string,
+    userRole: UserRole,
+  ) {
+    const media = await this.prisma.mediaContent.findUnique({
+      where: { id: mediaId },
+      select: {
+        id: true,
+        createdById: true,
+        coverImage: true,
+        assets: { select: { id: true } },
+      },
+    });
+
+    if (!media) throw new NotFoundException('Media not found');
+
+    if (!this.allowedMediaRoles.has(userRole) && media.createdById !== userId) {
+      throw new ForbiddenException('Not authorized to reorder this content');
+    }
+
+    // Every id must belong to this media, and the list must name all of them.
+    // A partial list would silently renumber some assets against stale
+    // positions, which is how duplicates and gaps creep in.
+    const known = new Set(media.assets.map((a) => a.id));
+    const unique = new Set(assetIds);
+    if (
+      unique.size !== assetIds.length ||
+      assetIds.length !== known.size ||
+      assetIds.some((id) => !known.has(id))
+    ) {
+      throw new BadRequestException(
+        'The order must list every asset on this media exactly once',
+      );
+    }
+
+    await this.prisma.$transaction(
+      assetIds.map((id, index) =>
+        this.prisma.mediaAsset.update({
+          where: { id },
+          data: { order: index },
+        }),
+      ),
+    );
+
+    const assets = await this.prisma.mediaAsset.findMany({
+      where: { mediaContentId: mediaId },
+      orderBy: { order: 'asc' },
+    });
+
+    // The cover follows the gallery. It is the same picture the listing leads
+    // with, so leaving it pinned to whatever used to be first would have the
+    // card and the page it opens disagree.
+    const lead = assets.find((a) => a.type === AssetType.IMAGE_2D);
+    if (lead && media.coverImage !== lead.cdnUrl) {
+      await this.prisma.mediaContent.update({
+        where: { id: mediaId },
+        data: { coverImage: lead.cdnUrl },
+      });
+    }
+
+    return { message: 'Order updated', assets };
   }
 
   async update(

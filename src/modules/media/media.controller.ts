@@ -28,6 +28,7 @@ import {
 } from './dto/create-media-content.dto';
 import { UpdateMediaContentDto } from './dto/update-media-content.dto';
 import { UpdateMediaAssetDto } from './dto/update-media-asset.dto';
+import { ReorderMediaAssetsDto } from './dto/reorder-media-assets.dto';
 import { MediaQueryDto } from './dto/media-query.dto';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import * as client from '@prisma/client';
@@ -125,6 +126,41 @@ export class MediaController {
     }
   }
 
+  /**
+   * Set the gallery order. The body names every asset on this media, first to
+   * last — position in that list becomes the order every read sorts by, so the
+   * first one leads the card in a listing and opens the detail page.
+   */
+  @Patch(':id/assets/order')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(...MediaRoles)
+  async reorderAssets(
+    @Param('id') id: string,
+    @Body() dto: ReorderMediaAssetsDto,
+    @CurrentUser() user: client.User,
+  ) {
+    try {
+      const result = await this.mediaService.reorderAssets(
+        id,
+        dto.assetIds,
+        user.id,
+        user.role,
+      );
+
+      return {
+        status: 'success',
+        message: result.message,
+        data: result.assets,
+      };
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+
+      throw new HttpException(
+        { status: 'error', message: 'Failed to reorder assets' },
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+  }
 
   @Get()
   async findAll(
