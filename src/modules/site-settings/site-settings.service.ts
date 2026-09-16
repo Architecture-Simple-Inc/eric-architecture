@@ -21,9 +21,6 @@ const DEFAULT_OFFICE_HOURS = {
   days: ALL_WEEKDAYS,
 };
 
-const MEDIA_QUICK_TAGS_KEY = 'media_quick_tags';
-const DEFAULT_MEDIA_QUICK_TAGS = ['ECO_FRIENDLY', 'SOLAR_POWERED', 'LUXURY'];
-
 const YOUTUBE_CHANNEL_URL_KEY = 'youtube_channel_url';
 
 export interface OfficeHours {
@@ -135,43 +132,6 @@ export class SiteSettingsService {
     } catch {
       return { ...DEFAULT_OFFICE_HOURS };
     }
-  }
-
-  /**
-   * The "Quick add" tag suggestions on the media form. Deliberately separate
-   * from the MediaTag rows attached to real media: removing a suggestion is a
-   * curation choice and must never strip the tag off published content.
-   */
-  async getMediaQuickTags(): Promise<string[]> {
-    const raw = await this.get(MEDIA_QUICK_TAGS_KEY);
-    if (!raw) return [...DEFAULT_MEDIA_QUICK_TAGS];
-
-    try {
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [...DEFAULT_MEDIA_QUICK_TAGS];
-      return parsed.filter((t): t is string => typeof t === 'string');
-    } catch {
-      return [...DEFAULT_MEDIA_QUICK_TAGS];
-    }
-  }
-
-  async setMediaQuickTags(tags: string[]): Promise<string[]> {
-    // Normalised the same way the media form normalises a typed tag, and
-    // de-duplicated so the list can't grow copies of the same suggestion.
-    const normalised = Array.from(
-      new Set(
-        tags
-          .map((t) => String(t ?? '').trim().toUpperCase().replace(/\s+/g, '_'))
-          .filter(Boolean),
-      ),
-    );
-
-    await this.set(
-      MEDIA_QUICK_TAGS_KEY,
-      JSON.stringify(normalised),
-      'Quick-add tag suggestions offered on the media create/edit form',
-    );
-    return this.getMediaQuickTags();
   }
 
   /** The firm's YouTube channel, or "" when none has been saved yet. */

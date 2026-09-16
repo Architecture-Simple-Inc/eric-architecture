@@ -665,13 +665,6 @@ export class MediaService {
               crop: true,
             },
           },
-          tags: {
-            include: {
-              tag: {
-                select: { name: true, slug: true },
-              },
-            },
-          },
         },
         skip,
         take: limit,
@@ -724,7 +717,6 @@ export class MediaService {
       },
       include: {
         assets: { orderBy: { order: 'asc' } },
-        tags: { include: { tag: true } },
         createdBy: { select: { id: true, name: true, avatar: true } },
       },
     });
@@ -940,9 +932,6 @@ export class MediaService {
               height: true,
               crop: true,
             },
-          },
-          tags: {
-            include: { tag: { select: { name: true, slug: true } } },
           },
         },
         skip,

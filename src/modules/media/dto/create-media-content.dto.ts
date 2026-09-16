@@ -92,11 +92,6 @@ export class CreateMediaContentDto {
   @IsOptional()
   categoryOther?: string;
 
-  @IsArray()
-  @IsString({ each: true })
-  @IsOptional()
-  projectTags?: string[];
-
   // Article/News specific
   @IsString()
   @IsOptional()

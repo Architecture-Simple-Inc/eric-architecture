@@ -132,30 +132,6 @@ export class SiteSettingsController {
     return { success: true, data: hours };
   }
 
-  // ── Media quick-add tags ───────────────────────────────────────────────
-
-  @Get('media-quick-tags')
-  @UseGuards(JwtAuthGuard)
-  async getMediaQuickTags() {
-    const tags = await this.siteSettingsService.getMediaQuickTags();
-    return { success: true, data: tags };
-  }
-
-  @Patch('media-quick-tags')
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(
-    client.UserRole.SUPER_ADMIN,
-    client.UserRole.ADMIN,
-    client.UserRole.MEDIA_MANAGER,
-  )
-  async updateMediaQuickTags(@Body('tags') tags: string[]) {
-    if (!Array.isArray(tags)) {
-      throw new BadRequestException('tags must be an array of strings');
-    }
-    const saved = await this.siteSettingsService.setMediaQuickTags(tags);
-    return { success: true, data: saved };
-  }
-
   // ── YouTube channel ────────────────────────────────────────────────────
 
   @Get('youtube-channel')

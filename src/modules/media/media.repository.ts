@@ -13,7 +13,6 @@ export class MediaRepository {
       where: { slug },
       include: {
         assets: true,
-        tags: { include: { tag: true } },
         createdBy: { select: { id: true, name: true } },
       },
     });
