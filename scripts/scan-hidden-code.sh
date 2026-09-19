@@ -20,6 +20,10 @@ SKIP_RE='^(package-lock\.json|.*\.min\.(js|css)|.*\.svg|.*\.map)$'
 # Indicators from the September 2026 incident.
 IOC_RE='A8-5066|0xa322E5f3D311D3080e6f0121063e9aDC2490Ef1a|eth\.blockscout\.com|x-payload-b64'
 
+# This file quotes those indicators, so it is exempt from the IOC rule only.
+# The length and padding rules below still apply to it.
+SELF="$(git ls-files --full-name -- "${BASH_SOURCE[0]}" 2>/dev/null | head -1)"
+
 findings=0
 
 report() {
@@ -51,9 +55,11 @@ while IFS= read -r file; do
   ' "$file")
 
   # 3. Known indicators of compromise.
-  while IFS= read -r hit; do
-    report "IOC MATCH   $file:$hit"
-  done < <(grep -nEi "$IOC_RE" "$file" 2>/dev/null | cut -d: -f1 | sort -u)
+  if [ "$file" != "$SELF" ]; then
+    while IFS= read -r hit; do
+      report "IOC MATCH   $file:$hit"
+    done < <(grep -nEi "$IOC_RE" "$file" 2>/dev/null | cut -d: -f1 | sort -u)
+  fi
 
 done < <(git ls-files)
 
