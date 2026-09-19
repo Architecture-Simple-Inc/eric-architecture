@@ -1,0 +1,103 @@
+name: Security
+
+on:
+  push:
+    branches: [main, master, development]
+  pull_request:
+  schedule:
+    # Weekly, so newly disclosed advisories surface without waiting for a push.
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  # Gate job. Everything that executes repository code depends on this, so a
+  # poisoned config cannot run on a runner that holds repository secrets.
+  # This exists because malicious code sat in eslint.config.mjs for five weeks
+  # (Aug 11 - Sep 19, 2026), hidden past column 273 behind a run of tabs.
+  hidden-code:
+    name: Hidden code scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan tracked files
+        run: bash scripts/scan-hidden-code.sh
+
+      - name: Pin eslint.config.mjs to its known-good hash
+        run: |
+          expected=6bc82fb2ad88ee60f1090f3018393e4cce0b9292fa568577a8b13e2570df1386
+          actual=$(sha256sum eslint.config.mjs | cut -d' ' -f1)
+          if [ "$actual" != "$expected" ]; then
+            echo "::error file=eslint.config.mjs::hash changed - expected $expected, got $actual"
+            echo "If you edited this file legitimately, update the hash in this workflow."
+            exit 1
+          fi
+          echo "eslint.config.mjs matches the known-good hash."
+
+  dependencies:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Audit all dependencies (advisory only)
+        run: npm audit || true
+
+      - name: Flag packages with install scripts
+        # How this class of compromise usually arrives.
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm query ":attr(scripts, [preinstall]), :attr(scripts, [install]), :attr(scripts, [postinstall])" \
+            --json 2>/dev/null | node -e "
+              let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{
+                let p=[];try{p=JSON.parse(s||'[]')}catch{}
+                if(!p.length)return console.log('No dependencies declare install scripts.');
+                console.log('Dependencies with install scripts (review before upgrading):');
+                for(const x of p)console.log('  '+x.name+'@'+x.version);
+              });"
+
+  tests:
+    name: Security regression tests
+    runs-on: ubuntu-latest
+    needs: hidden-code
+    env:
+      # prisma generate needs the variable defined; it never connects.
+      DATABASE_URL: postgresql://user:pass@localhost:5432/db?schema=public
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - run: npm ci
+      - run: npx prisma generate
+      - name: Run unit and authorization tests
+        run: npm test
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    # Must not run before hidden-code: ESLint executes eslint.config.mjs, which
+    # is exactly how the implant was designed to be triggered.
+    needs: hidden-code
+    env:
+      DATABASE_URL: postgresql://user:pass@localhost:5432/db?schema=public
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx eslint "{src,apps,libs,test}/**/*.ts" --max-warnings=-1
