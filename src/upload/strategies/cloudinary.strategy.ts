@@ -315,6 +315,125 @@ export class CloudinaryStrategy {
   }
 
   /**
+   * Sign a browser-to-Cloudinary upload.
+   *
+   * Videos and plan files are too large to buffer through this server (Multer
+   * holds the whole file in memory), so the browser sends them straight to
+   * Cloudinary with this signature. The signature pins the folder and delivery
+   * type, so a signed request cannot be reused to drop a file anywhere else.
+   */
+  signDirectUpload(params: {
+    folder: string;
+    resourceType: 'image' | 'video' | 'raw' | 'auto';
+    type: 'upload' | 'authenticated';
+  }) {
+    const config = cloudinary.config();
+    const timestamp = Math.round(Date.now() / 1000);
+    const toSign: Record<string, string | number> = {
+      folder: params.folder,
+      timestamp,
+      type: params.type,
+    };
+    const signature = cloudinary.utils.api_sign_request(
+      toSign,
+      config.api_secret as string,
+    );
+    return {
+      cloudName: config.cloud_name as string,
+      apiKey: config.api_key as string,
+      timestamp,
+      signature,
+      folder: params.folder,
+      type: params.type,
+      resourceType: params.resourceType,
+      uploadUrl: `https://api.cloudinary.com/v1_1/${config.cloud_name}/${params.resourceType}/upload`,
+    };
+  }
+
+  /**
+   * Look up an asset by public ID, delivery type and resource type. Used to
+   * confirm a direct upload really landed before recording it, and to read its
+   * size and duration from Cloudinary rather than trusting the browser.
+   */
+  async getResource(
+    publicId: string,
+    options: { resourceType: string; type: 'upload' | 'authenticated' },
+  ): Promise<any | null> {
+    try {
+      return await cloudinary.api.resource(publicId, {
+        resource_type: options.resourceType,
+        type: options.type,
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Cloudinary resource lookup failed for ${publicId}: ${(error as any)?.error?.message ?? (error as Error).message}`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Delete an asset whose resource or delivery type is not the default image
+   * upload — videos, raw files, authenticated files. `delete()` above only
+   * reaches public images.
+   */
+  async destroy(
+    publicId: string,
+    options: { resourceType: string; type: 'upload' | 'authenticated' },
+  ): Promise<boolean> {
+    try {
+      const result = await cloudinary.uploader.destroy(publicId, {
+        resource_type: options.resourceType,
+        type: options.type,
+        invalidate: true,
+      });
+      return result.result === 'ok';
+    } catch (error) {
+      this.logger.error(`Cloudinary destroy failed for ${publicId}:`, error);
+      return false;
+    }
+  }
+
+  /**
+   * A short-lived download link for an authenticated asset. Anyone holding the
+   * link can fetch the file until it expires, so it is only ever handed out
+   * after the caller has been checked.
+   */
+  privateDownloadUrl(
+    publicId: string,
+    options: {
+      resourceType: string;
+      format?: string | null;
+      fileName?: string;
+      expiresInSeconds?: number;
+    },
+  ): string {
+    const expiresAt =
+      Math.round(Date.now() / 1000) + (options.expiresInSeconds ?? 300);
+    return cloudinary.utils.private_download_url(
+      publicId,
+      options.format ?? '',
+      {
+        resource_type: options.resourceType,
+        type: 'authenticated',
+        expires_at: expiresAt,
+        attachment: true,
+        ...(options.fileName ? { target_filename: options.fileName } : {}),
+      } as any,
+    );
+  }
+
+  /** The poster frame Cloudinary renders for an uploaded video. */
+  videoPosterUrl(publicId: string): string {
+    return cloudinary.url(publicId, {
+      resource_type: 'video',
+      format: 'jpg',
+      secure: true,
+      transformation: [{ start_offset: '1' }],
+    });
+  }
+
+  /**
    * Get asset info from Cloudinary
    * @param publicId - Cloudinary public ID
    * @returns Asset metadata

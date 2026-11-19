@@ -339,6 +339,12 @@ model User {
   uploadedProjectDocuments ProjectDocument[]
   scheduleBlocks       ScheduleBlock[]     @relation("ScheduleBlockOwner")
   createdScheduleBlocks ScheduleBlock[]    @relation("ScheduleBlockCreator")
+  // ── Catalog (Shop + From the Studio) ──
+  createdProducts              Product[]            @relation("CreatedProducts")
+  studioVideos                 StudioVideo[]        @relation("CreatedStudioVideos")
+  shopOrders                   ShopOrder[]          @relation("CustomerShopOrders")
+  reviewedShopRefunds          ShopRefundRequest[]  @relation("ReviewedShopRefunds")
+  shopExpenses                 ShopExpense[]        @relation("CreatedShopExpenses")
 
   @@index([email])
   @@index([googleId])
@@ -1814,4 +1820,383 @@ model Payment {
   @@index([projectRequestId])
   @@index([paymentStatus])
   @@map("payments")
+}
+
+// ══════════════════════════════════════════════════════════════
+// CATALOG — Shop + From the Studio
+//
+// Replaces Newsfeed and World Project in the dashboard's Media (now Catalog)
+// tab. Those MediaContent rows are left untouched; only the UI stops using
+// them.
+// ══════════════════════════════════════════════════════════════
+
+/// What the customer sees as the item type, and what the shop filter offers.
+enum ShopItemType {
+  DIGITAL
+  PLANS
+  MERCHANDISE
+}
+
+/// How an item reaches the customer. Separate from item type because the
+/// type is a merchandising label and this decides shipping, inventory and
+/// downloads.
+enum ProductFulfillment {
+  PHYSICAL
+  DIGITAL
+}
+
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  INACTIVE
+}
+
+model Product {
+  id          String             @id @default(uuid())
+  slug        String             @unique
+  title       String
+  description String             @db.Text
+  itemType    ShopItemType
+  fulfillment ProductFulfillment
+  status      ProductStatus      @default(DRAFT)
+
+  price    Decimal @db.Decimal(10, 2)
+  /// What one unit costs the studio to produce. Copied onto each order line at
+  /// purchase, so Shop Cost reflects the cost at the time of sale, not today's.
+  unitCost Decimal @default(0) @db.Decimal(10, 2)
+
+  /// Plans are sold under a single-construction-use license the buyer must
+  /// accept before paying. The text is copied onto the order line when they do.
+  requiresLicense Boolean @default(false)
+  licenseText     String? @db.Text
+
+  /// Stripe Tax product tax code. Null uses the default for the fulfillment
+  /// (general tangible goods, or digital goods).
+  taxCode String?
+
+  displayOrder  Int     @default(0)
+  isFeatured    Boolean @default(false)
+  featuredOrder Int?
+
+  createdById String
+  createdBy   User   @relation("CreatedProducts", fields: [createdById], references: [id])
+
+  images     ProductImage[]
+  variants   ProductVariant[]
+  files      ProductFile[]
+  orderItems ShopOrderItem[]
+
+  /// Removing a product hides it everywhere but keeps the row, so past orders,
+  /// receipts and reports still resolve it.
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([status])
+  @@index([itemType])
+  @@index([isFeatured])
+  @@index([deletedAt])
+  @@map("products")
+}
+
+model ProductImage {
+  id        String  @id @default(uuid())
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  url      String
+  publicId String
+  width    Int?
+  height   Int?
+  order    Int    @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@index([productId])
+  @@map("product_images")
+}
+
+/// A sellable size/colour of a product, and the unit inventory is counted in.
+/// Every physical product has at least one; one with no sizes or colours has a
+/// single variant with both null.
+model ProductVariant {
+  id        String  @id @default(uuid())
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  size      String?
+  color     String?
+  sku       String?
+  inventory Int     @default(0)
+  isActive  Boolean @default(true)
+  order     Int     @default(0)
+
+  orderItems ShopOrderItem[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([productId])
+  @@map("product_variants")
+}
+
+/// A downloadable file delivered after payment. Stored as an authenticated
+/// Cloudinary asset, so it can only be fetched through a signed, expiring URL.
+model ProductFile {
+  id        String  @id @default(uuid())
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  fileName     String
+  publicId     String
+  resourceType String // "raw" | "image" | "video", as Cloudinary stored it
+  format       String?
+  size         Int     @default(0)
+  order        Int     @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@index([productId])
+  @@map("product_files")
+}
+
+enum ShopOrderStatus {
+  PENDING_PAYMENT
+  PAID
+  SHIPPED
+  DOWNLOADED
+  REFUND_REQUESTED
+  REFUNDED
+  CANCELED
+}
+
+model ShopOrder {
+  id String @id @default(uuid())
+
+  /// Human order number, shown as e.g. "AS-2026-00042".
+  number Int @unique @default(autoincrement())
+
+  /// Null for guest checkout. A logged-in customer's orders also appear in
+  /// their dashboard.
+  userId String?
+  user   User?   @relation("CustomerShopOrders", fields: [userId], references: [id], onDelete: SetNull)
+
+  email              String
+  customerName       String
+  phone              String?
+  subscribeToUpdates Boolean @default(false)
+  shippingAddress    Json?
+  billingAddress     Json?
+
+  status ShopOrderStatus @default(PENDING_PAYMENT)
+
+  // Money, all USD. grandTotal = subtotal - discountTotal + shippingTotal + taxTotal.
+  subtotal      Decimal @db.Decimal(10, 2)
+  discountTotal Decimal @default(0) @db.Decimal(10, 2)
+  shippingTotal Decimal @default(0) @db.Decimal(10, 2)
+  taxTotal      Decimal @default(0) @db.Decimal(10, 2)
+  grandTotal    Decimal @db.Decimal(10, 2)
+  refundedTotal Decimal @default(0) @db.Decimal(10, 2)
+
+  /// Cost of goods at the time of sale (sum of line unitCost × quantity).
+  costTotal Decimal @default(0) @db.Decimal(10, 2)
+  /// Stripe's processing fee, read from the balance transaction once paid.
+  /// Shop Cost reads it from here, so it is never also entered as a ShopExpense.
+  stripeFee Decimal @default(0) @db.Decimal(10, 2)
+
+  discountCodeId   String?
+  discountCode     DiscountCode? @relation(fields: [discountCodeId], references: [id], onDelete: SetNull)
+  discountCodeText String?
+
+  stripePaymentIntentId  String? @unique
+  stripeTaxCalculationId String?
+  stripeTaxTransactionId String?
+
+  /// Secret in the receipt email's links: order lookup, downloads and refund
+  /// requests for guests who have no login.
+  accessToken String @unique
+
+  trackingNumber String?
+  carrier        String?
+
+  paidAt       DateTime?
+  shippedAt    DateTime?
+  downloadedAt DateTime?
+  refundedAt   DateTime?
+  canceledAt   DateTime?
+
+  items          ShopOrderItem[]
+  refundRequests ShopRefundRequest[]
+  expenses       ShopExpense[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([email])
+  @@index([userId])
+  @@index([paidAt])
+  @@map("shop_orders")
+}
+
+/// A line on an order. Everything a receipt needs is copied here at purchase,
+/// so editing or removing the product later never changes a past order.
+model ShopOrderItem {
+  id      String    @id @default(uuid())
+  orderId String
+  order   ShopOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  productId String?
+  product   Product?        @relation(fields: [productId], references: [id], onDelete: SetNull)
+  variantId String?
+  variant   ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+
+  title       String
+  itemType    ShopItemType
+  fulfillment ProductFulfillment
+  size        String?
+  color       String?
+
+  unitPrice    Decimal @db.Decimal(10, 2)
+  unitCost     Decimal @default(0) @db.Decimal(10, 2)
+  quantity     Int
+  lineSubtotal Decimal @db.Decimal(10, 2)
+  lineDiscount Decimal @default(0) @db.Decimal(10, 2)
+  lineTax      Decimal @default(0) @db.Decimal(10, 2)
+
+  licenseAcceptedAt DateTime?
+  licenseText       String?   @db.Text
+
+  downloadCount     Int       @default(0)
+  firstDownloadedAt DateTime?
+
+  @@index([orderId])
+  @@index([productId])
+  @@map("shop_order_items")
+}
+
+model ShopRefundRequest {
+  id      String    @id @default(uuid())
+  orderId String
+  order   ShopOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  reason String       @db.Text
+  status RefundStatus @default(PENDING)
+  amount Decimal      @db.Decimal(10, 2)
+
+  /// The order's status before the request, restored if it is rejected.
+  previousStatus ShopOrderStatus
+
+  reviewedById String?
+  reviewedBy   User?     @relation("ReviewedShopRefunds", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewedAt   DateTime?
+  adminNote    String?   @db.Text
+
+  stripeRefundId String? @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([orderId])
+  @@index([status])
+  @@map("shop_refund_requests")
+}
+
+enum DiscountType {
+  PERCENT
+  FIXED
+}
+
+model DiscountCode {
+  id    String       @id @default(uuid())
+  /// Stored upper-case; customers may type it in any case.
+  code  String       @unique
+  type  DiscountType
+  value Decimal      @db.Decimal(10, 2)
+
+  isActive       Boolean   @default(true)
+  startsAt       DateTime?
+  expiresAt      DateTime?
+  maxRedemptions Int?
+  timesRedeemed  Int       @default(0)
+  minSubtotal    Decimal?  @db.Decimal(10, 2)
+
+  orders ShopOrder[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("discount_codes")
+}
+
+/// A shop expense entered by hand: production runs, packaging, postage
+/// bought in bulk. Per-sale cost of goods and Stripe fees come from orders and
+/// are never entered here, so nothing is counted twice.
+model ShopExpense {
+  id          String   @id @default(uuid())
+  date        DateTime
+  category    String // MERCHANDISE | PRODUCTION | PACKAGING | SHIPPING | PAYMENT_PROCESSING | OTHER
+  description String
+  amount      Decimal  @db.Decimal(10, 2)
+
+  orderId String?
+  order   ShopOrder? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  createdById String
+  createdBy   User   @relation("CreatedShopExpenses", fields: [createdById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([date])
+  @@map("shop_expenses")
+}
+
+enum StudioVideoCategory {
+  DRAWING_LESSON
+  BLOG_POST
+  PROJECT_TIMELINE
+}
+
+enum StudioVideoSource {
+  UPLOAD
+  LINK
+}
+
+enum StudioVideoStatus {
+  DRAFT
+  PUBLISHED
+}
+
+model StudioVideo {
+  id          String              @id @default(uuid())
+  title       String
+  description String?             @db.Text
+  category    StudioVideoCategory
+  status      StudioVideoStatus   @default(DRAFT)
+
+  source        StudioVideoSource
+  /// Playable URL: the Cloudinary video for an upload, or the external link
+  /// (YouTube, Vimeo or a direct file).
+  videoUrl      String
+  videoPublicId String?
+  duration      Int?
+
+  thumbnailUrl      String?
+  thumbnailPublicId String?
+
+  displayOrder Int       @default(0)
+  uploadDate   DateTime  @default(now())
+  publishedAt  DateTime?
+
+  createdById String
+  createdBy   User   @relation("CreatedStudioVideos", fields: [createdById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([category])
+  @@index([displayOrder])
+  @@map("studio_videos")
 }

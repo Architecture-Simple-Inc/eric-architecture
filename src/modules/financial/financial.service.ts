@@ -1,3 +1,4 @@
+import { computeShopFinancials } from '../catalog/shop-finance';
 import {
   Injectable,
   Logger,
@@ -720,8 +721,24 @@ export class FinancialService {
     // repayment is not booked as revenue as well. Counting both would show a
     // permit fee as profit.
     const reimbursableCost = invoiceTotals.reimbursableCost;
+
+    // The Shop: its revenue (products after discounts and refunds, plus
+    // shipping — never sales tax, which is owed to the state) joins the firm's
+    // revenue, and Shop Cost joins its expenses. Both come straight from the
+    // Shop's orders and expenses, so nothing is entered twice.
+    const shop = await computeShopFinancials(
+      this.prisma,
+      isYearScope ? { from: yearStart, to: yearEnd } : {},
+    );
+    const shopIncome = shop.revenue + shop.shippingRevenue;
+    const firmRevenue = totalRevenue + shopIncome;
+
     const totalProfit =
-      totalRevenue - totalOverhead - totalLaborCost - reimbursableCost;
+      firmRevenue -
+      totalOverhead -
+      totalLaborCost -
+      reimbursableCost -
+      shop.cost.total;
 
     // ─── Project counts ────────────────────────────────────────────────
     // Active    = ACTIVE at some point during the scope year — a project that
@@ -789,8 +806,13 @@ export class FinancialService {
         expenseCount: overheadExpenses.length,
       },
       revenue: {
+        // Net revenue for the whole business: projects plus the Shop.
+        total: firmRevenue,
+        // Projects alone (what `total` was before the Shop existed).
+        projectNet: totalRevenue,
+        shopRevenue: shop.revenue,
+        shopShipping: shop.shippingRevenue,
         // Gross Revenue is now money received, not money contracted.
-        total: totalRevenue,
         grossRevenue: paidGrossRevenue,
 
         // What was signed for, kept alongside so the panel can show promised
@@ -845,9 +867,14 @@ export class FinancialService {
         totalProjectOverhead: laborOverhead,
         firmBillingRate,
       },
+      /**
+       * The Shop's own lines. Sales tax collected is a liability held for the
+       * state: shown, never counted as revenue.
+       */
+      shop,
       profit: {
         total: totalProfit,
-        margin: totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : 0,
+        margin: firmRevenue > 0 ? (totalProfit / firmRevenue) * 100 : 0,
       },
     };
   }
@@ -2695,7 +2722,15 @@ export class FinancialService {
         // above now, and counting it in both places charged those hours twice.
         const overheadCost = monthlyOverhead;
 
-        const profit = revenue - laborCost - overheadCost;
+        // The Shop's month, booked by payment date like the revenue above.
+        const shop = await computeShopFinancials(this.prisma, {
+          from: month.start,
+          to: month.end,
+        });
+        const shopRevenue = shop.revenue + shop.shippingRevenue;
+        const shopCost = shop.cost.total;
+
+        const profit = revenue + shopRevenue - laborCost - overheadCost - shopCost;
 
         // 4. Utilization = billable hours / total hours for the month
         const monthBillable = allTimecards.reduce((sum, tc) => sum + Number(tc.billableHours || 0), 0);
@@ -2704,10 +2739,13 @@ export class FinancialService {
 
         return {
           month: month.label,
-          revenue,
+          revenue: revenue + shopRevenue,
+          projectRevenue: revenue,
+          shopRevenue,
           laborCost,
           overheadCost,
-          totalCost: laborCost + overheadCost,
+          shopCost,
+          totalCost: laborCost + overheadCost + shopCost,
           profit,
           utilization: Math.round(utilization),
         };

@@ -31,6 +31,7 @@ import { SiteSettingsModule } from './modules/site-settings/site-settings.module
 import { ContactModule } from './modules/contact/contact.module';
 import { ProjectAttachmentModule } from './modules/project-manager/project-attachment/project-attachment.module';
 import { ProjectDocumentModule } from './modules/project-manager/project-document/project-document.module';
+import { CatalogModule } from './modules/catalog/catalog.module';
 
 @Module({
   imports: [
@@ -71,6 +72,7 @@ import { ProjectDocumentModule } from './modules/project-manager/project-documen
     ContactModule,
     ProjectAttachmentModule,
     ProjectDocumentModule,
+    CatalogModule,
   ],
   providers: [
     // MailerService is provided and exported by MailerModule — declaring it

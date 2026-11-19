@@ -14,9 +14,26 @@ import { ConfigService } from '@nestjs/config';
 import { clientProjectLink } from 'src/common/notification-links';
 import { InvoiceService } from '../project-manager/invoice/invoice.service';
 
+/**
+ * Handles a succeeded PaymentIntent that another module created. Keyed by the
+ * intent's `metadata.kind`; see `registerPaymentIntentHandler`.
+ */
+export type PaymentIntentHandler = (paymentIntent: any) => Promise<void>;
+
 @Injectable()
 export class PaymentService {
   private readonly logger = new Logger(PaymentService.name);
+
+  /**
+   * Stripe posts every event to the one webhook this module owns. Modules that
+   * take payments of their own (the Shop) register here rather than this
+   * module importing them, which would make the two depend on each other.
+   */
+  private readonly intentHandlers = new Map<string, PaymentIntentHandler>();
+
+  registerPaymentIntentHandler(kind: string, handler: PaymentIntentHandler) {
+    this.intentHandlers.set(kind, handler);
+  }
 
   constructor(
     private prisma: PrismaService,
@@ -142,6 +159,17 @@ export class PaymentService {
    */
   async handleWebhookEvent(event: any) {
     this.logger.log(`Received Stripe webhook event: ${event.type}`);
+
+    // A payment another module owns. Errors propagate so the controller
+    // answers non-2xx and Stripe retries the delivery.
+    if (event.type === 'payment_intent.succeeded') {
+      const kind = event.data.object?.metadata?.kind;
+      const handler = kind ? this.intentHandlers.get(kind) : undefined;
+      if (handler) {
+        await handler(event.data.object);
+        return;
+      }
+    }
 
     let paymentId: string | undefined;
     let invoiceId: string | undefined;
