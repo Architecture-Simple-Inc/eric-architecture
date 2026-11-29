@@ -17,7 +17,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { StripeService } from '../payment/stripe.service';
 import { PaymentService } from '../payment/payment.service';
 import { AddressDto, CartLineDto, CheckoutDto, QuoteDto } from './dto/checkout.dto';
-import { DEFAULT_PLAN_LICENSE_TEXT } from './catalog.constants';
+import { DEFAULT_PLAN_LICENSE_TEXT, licenseRequired } from './catalog.constants';
 import {
   allocate,
   formatOrderNumber,
@@ -30,10 +30,12 @@ import {
   tokenMatches,
 } from './shop.util';
 import { ShopEmailsService } from './shop-emails.service';
+import { ShopPromotionsService } from '../promotions/shop-promotions.service';
 
 export const SHOP_INTENT_KIND = 'shop_order';
 const SHIPPING_SETTING_KEY = 'shop_flat_shipping_usd';
-const DEFAULT_SHIPPING_USD = 17;
+/** Shipping is free unless a rate is set in SiteSettings (shop_flat_shipping_usd). */
+const DEFAULT_SHIPPING_USD = 0;
 const STRIPE_MIN_CENTS = 50;
 
 export interface PricedLine {
@@ -55,12 +57,29 @@ export interface PricedLine {
   taxCode: string;
   requiresLicense: boolean;
   licenseText: string | null;
+  /** The product's own price; `unitCents` is lower when a promotion applies. */
+  regularUnitCents: number;
+  /** The Shop promotion this line is priced under, if any. */
+  promotion: {
+    id: string;
+    code: string;
+    title: string;
+    summary: string;
+    termsText: string;
+    allowCodeStacking: boolean;
+  } | null;
+  /** (regular − promotional) × quantity. */
+  promotionDiscountCents: number;
+  /** Why a live promotion did not apply to this line (units all claimed). */
+  promotionNote: string | null;
 }
 
 export interface PricedBasket {
   lines: PricedLine[];
   subtotalCents: number;
   discountCents: number;
+  /** Already reflected in subtotalCents; reported, never subtracted again. */
+  promotionDiscountCents: number;
   shippingCents: number;
   hasPhysical: boolean;
   discount: DiscountCode | null;
@@ -88,6 +107,7 @@ export class ShopCheckoutService implements OnModuleInit {
     private readonly payments: PaymentService,
     private readonly config: ConfigService,
     private readonly emails: ShopEmailsService,
+    private readonly shopPromotions: ShopPromotionsService,
   ) {}
 
   onModuleInit() {
@@ -126,6 +146,10 @@ export class ShopCheckoutService implements OnModuleInit {
       },
     });
     const byId = new Map(products.map((p) => [p.id, p]));
+    // Live Shop promotions on these products, with the units each has left.
+    const offers = await this.shopPromotions.offersFor(
+      products.filter((p) => !p.deletedAt && p.status === ProductStatus.ACTIVE),
+    );
 
     const problems: PricedBasket['problems'] = [];
     const lines: PricedLine[] = [];
@@ -181,7 +205,21 @@ export class ShopCheckoutService implements OnModuleInit {
         continue;
       }
 
-      const unitCents = toCents(product.price);
+      // A live promotion sets the price — unless its units are all claimed,
+      // when the regular price applies. Asking for more than are left is
+      // refused rather than quietly mixing prices on one line.
+      const regularUnitCents = toCents(product.price);
+      const offer = offers.get(product.id);
+      if (offer && offer.remaining !== null && offer.remaining > 0 && offer.remaining < item.quantity) {
+        problems.push({
+          productId: product.id,
+          variantId,
+          message: `${product.title}: only ${offer.remaining} left at the promotional price. Reduce the quantity to ${offer.remaining}.`,
+        });
+        continue;
+      }
+      const applied = !!offer && (offer.remaining === null || offer.remaining >= item.quantity);
+      const unitCents = applied ? offer.promoCents : regularUnitCents;
       lines.push({
         reference: `L${lines.length + 1}`,
         productId: product.id,
@@ -200,21 +238,55 @@ export class ShopCheckoutService implements OnModuleInit {
         discountCents: 0,
         taxCode:
           product.taxCode || (isPhysical ? TAX_CODES.physical : TAX_CODES.digital),
-        requiresLicense: product.requiresLicense,
-        licenseText: product.requiresLicense
+        requiresLicense: licenseRequired(product.itemType, product.requiresLicense),
+        licenseText: licenseRequired(product.itemType, product.requiresLicense)
           ? product.licenseText || DEFAULT_PLAN_LICENSE_TEXT
           : null,
+        regularUnitCents,
+        promotion: applied
+          ? {
+              id: offer.promotionId,
+              code: offer.code,
+              title: offer.title,
+              summary: offer.summary,
+              termsText: offer.termsText,
+              allowCodeStacking: offer.allowCodeStacking,
+            }
+          : null,
+        promotionDiscountCents: applied
+          ? (regularUnitCents - offer.promoCents) * item.quantity
+          : 0,
+        promotionNote:
+          offer && !applied
+            ? 'The promotional units have all been claimed; the regular price applies.'
+            : null,
       });
     }
 
     const subtotalCents = lines.reduce((s, l) => s + l.subtotalCents, 0);
     const hasPhysical = lines.some((l) => l.fulfillment === ProductFulfillment.PHYSICAL);
 
-    const { discount, discountCents, message } = await this.applyDiscount(
-      discountCode,
-      subtotalCents,
+    // A discount code applies to regular-priced lines, and to promotional
+    // ones only where that promotion allows stacking (off by default).
+    const eligible = lines.map((l) => !l.promotion || l.promotion.allowCodeStacking);
+    const eligibleSubtotal = lines.reduce(
+      (s, l, i) => s + (eligible[i] ? l.subtotalCents : 0),
+      0,
     );
-    allocate(discountCents, lines.map((l) => l.subtotalCents)).forEach((d, i) => {
+    let { discount, discountCents, message } = await this.applyDiscount(
+      discountCode,
+      eligibleSubtotal,
+    );
+    if (discountCode?.trim() && eligibleSubtotal === 0 && lines.some((l) => l.promotion)) {
+      discount = null;
+      discountCents = 0;
+      message =
+        "That discount code can't be combined with the promotional price on the items in your bag.";
+    }
+    allocate(
+      discountCents,
+      lines.map((l, i) => (eligible[i] ? l.subtotalCents : 0)),
+    ).forEach((d, i) => {
       lines[i].discountCents = d;
     });
 
@@ -222,6 +294,7 @@ export class ShopCheckoutService implements OnModuleInit {
       lines,
       subtotalCents,
       discountCents,
+      promotionDiscountCents: lines.reduce((s, l) => s + l.promotionDiscountCents, 0),
       shippingCents: hasPhysical ? await this.shippingCents() : 0,
       hasPhysical,
       discount,
@@ -328,14 +401,27 @@ export class ShopCheckoutService implements OnModuleInit {
         color: l.color,
         imageUrl: l.imageUrl,
         unitPrice: l.unitCents / 100,
+        regularUnitPrice: l.regularUnitCents / 100,
         quantity: l.quantity,
         lineTotal: l.subtotalCents / 100,
         requiresLicense: l.requiresLicense,
         licenseText: l.licenseText,
+        promotion: l.promotion
+          ? {
+              code: l.promotion.code,
+              title: l.promotion.title,
+              summary: l.promotion.summary,
+              termsText: l.promotion.termsText,
+              allowCodeStacking: l.promotion.allowCodeStacking,
+            }
+          : null,
+        promotionNote: l.promotionNote,
       })),
       problems: basket.problems,
       subtotal: basket.subtotalCents / 100,
       discount: basket.discountCents / 100,
+      /** Savings already included in the line prices, for display. */
+      promotionDiscount: basket.promotionDiscountCents / 100,
       discountCode: basket.discount?.code ?? null,
       discountMessage: basket.discountMessage,
       shipping: basket.shippingCents / 100,
@@ -402,7 +488,15 @@ export class ShopCheckoutService implements OnModuleInit {
     });
     const now = new Date();
 
-    const order = await this.prisma.shopOrder.create({
+    // The order (and with it the hold on any promotional units) is created
+    // in the same transaction that locks those promotions and re-checks the
+    // units — so the last unit cannot go to two buyers.
+    const claims = basket.lines
+      .filter((l) => l.promotion)
+      .map((l) => ({ promotionId: l.promotion!.id, quantity: l.quantity, title: l.title }));
+    const order = await this.prisma.$transaction(async (tx) => {
+      await this.shopPromotions.lockAndVerify(tx, claims);
+      return tx.shopOrder.create({
       data: {
         userId,
         email: dto.email.trim().toLowerCase(),
@@ -422,6 +516,7 @@ export class ShopCheckoutService implements OnModuleInit {
         ),
         discountCodeId: basket.discount?.id ?? null,
         discountCodeText: basket.discount?.code ?? null,
+        promotionDiscountTotal: fromCents(basket.promotionDiscountCents),
         stripeTaxCalculationId: tax.calculationId,
         accessToken: newAccessToken(),
         items: {
@@ -441,9 +536,15 @@ export class ShopCheckoutService implements OnModuleInit {
             lineTax: fromCents(tax.lineTaxCents[i] ?? 0),
             licenseAcceptedAt: l.requiresLicense ? now : null,
             licenseText: l.licenseText,
+            promotionId: l.promotion?.id ?? null,
+            promotionCode: l.promotion?.code ?? null,
+            regularUnitPrice: l.promotion ? fromCents(l.regularUnitCents) : null,
+            promotionDiscount: fromCents(l.promotionDiscountCents),
+            promotionTermsText: l.promotion?.termsText ?? null,
           })),
         },
       },
+      });
     });
 
     const orderNumber = formatOrderNumber(order.number, order.createdAt);
@@ -537,6 +638,7 @@ export class ShopCheckoutService implements OnModuleInit {
     }
 
     const orderNumber = formatOrderNumber(order.number, order.createdAt);
+    let closedPromotions: string[] = [];
     const transitioned = await this.prisma.$transaction(async (tx) => {
       // A payment can succeed after the cleanup job cancelled the order (the
       // buyer paid in an old tab), so CANCELED is accepted here too.
@@ -575,10 +677,15 @@ export class ShopCheckoutService implements OnModuleInit {
           data: { timesRedeemed: { increment: 1 } },
         });
       }
+
+      // Held units become sold; a promotion that is now used up closes here
+      // and the regular price returns.
+      closedPromotions = await this.shopPromotions.recordSale(tx, order.items);
       return true;
     });
 
     if (!transitioned) return;
+    await this.shopPromotions.afterSale(closedPromotions);
     this.logger.log(`Shop order ${orderNumber} paid`);
 
     // After the commit: none of these may undo a payment that has happened.

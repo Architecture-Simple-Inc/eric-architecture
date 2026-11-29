@@ -24,7 +24,14 @@ export interface ShopFinancials {
   orderCount: number;
   /** Product sales after discounts, before refunds. Excludes tax and shipping. */
   grossSales: number;
+  /** Discount-code savings. */
   discounts: number;
+  /**
+   * What Shop promotions took off regular prices. Informational: orders are
+   * already priced at the promotional price, so this is never subtracted
+   * from sales again.
+   */
+  promotionDiscounts: number;
   /** Refunded product + shipping, excluding the tax refunded with them. */
   refunds: number;
   /** Shop Revenue: product sales after discounts and refunds, excluding tax. */
@@ -63,6 +70,7 @@ export async function computeShopFinancials(
       select: {
         subtotal: true,
         discountTotal: true,
+        promotionDiscountTotal: true,
         shippingTotal: true,
         taxTotal: true,
         grandTotal: true,
@@ -79,6 +87,7 @@ export async function computeShopFinancials(
 
   let grossSales = 0;
   let discounts = 0;
+  let promotionDiscounts = 0;
   let refunds = 0;
   let revenue = 0;
   let shipping = 0;
@@ -98,6 +107,7 @@ export async function computeShopFinancials(
 
     grossSales += net;
     discounts += toCents(o.discountTotal);
+    promotionDiscounts += toCents(o.promotionDiscountTotal);
     revenue += Math.round(net * kept);
     shipping += Math.round(ship * kept);
     refunds += Math.round((net + ship) * (1 - kept));
@@ -116,6 +126,7 @@ export async function computeShopFinancials(
     orderCount: orders.length,
     grossSales: d(grossSales),
     discounts: d(discounts),
+    promotionDiscounts: d(promotionDiscounts),
     refunds: d(refunds),
     revenue: d(revenue),
     shippingRevenue: d(shipping),

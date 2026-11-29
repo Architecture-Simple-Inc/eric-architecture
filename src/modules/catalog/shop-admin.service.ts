@@ -467,6 +467,7 @@ export class ShopAdminService {
       subtotal: Number(o.subtotal),
       discount: Number(o.discountTotal),
       discountCode: o.discountCodeText,
+      promotionDiscount: Number(o.promotionDiscountTotal),
       shipping: Number(o.shippingTotal),
       tax: Number(o.taxTotal),
       total,
@@ -493,6 +494,16 @@ export class ShopAdminService {
         lineSubtotal: Number(i.lineSubtotal),
         lineDiscount: Number(i.lineDiscount),
         lineTax: Number(i.lineTax),
+        // Bought at a Shop promotion's price: kept as it was at purchase.
+        promotion: i.promotionId || i.promotionCode
+          ? {
+              code: i.promotionCode,
+              regularUnitPrice:
+                i.regularUnitPrice === null ? null : Number(i.regularUnitPrice),
+              discount: Number(i.promotionDiscount),
+              termsText: i.promotionTermsText,
+            }
+          : null,
         licenseAcceptedAt: i.licenseAcceptedAt,
         downloadCount: i.downloadCount,
         firstDownloadedAt: i.firstDownloadedAt,

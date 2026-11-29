@@ -16,6 +16,7 @@ import { JwtAuthGuard } from 'src/common/guards/auth.guard';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import * as client from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { PromotionSubmissionsService } from 'src/modules/promotions/promotion-submissions.service';
 
 @Controller('notifications')
 @UseGuards(JwtAuthGuard)
@@ -23,6 +24,7 @@ export class NotificationController {
   constructor(
     private readonly notificationService: NotificationService,
     private readonly prisma: PrismaService,
+    private readonly promotionSubmissions: PromotionSubmissionsService,
   ) {}
 
   @Get()
@@ -105,6 +107,15 @@ export class NotificationController {
       data: { isApproved: true },
     });
 
+    // A promotional submission is accepted under the promotion at the same
+    // time: numbered, counted, and the promotion closed if that was the last
+    // place. A no-op for ordinary requests.
+    const promotion = await this.promotionSubmissions.decide(
+      notification.projectRequestId,
+      'ACCEPT',
+      user.id,
+    );
+
     // Mark notification as read
     await this.notificationService.markAsRead(notificationId, user.id);
 
@@ -119,7 +130,9 @@ export class NotificationController {
 
     return {
       success: true,
-      message: 'Project request accepted and moved to inquiry',
+      message: promotion?.identifier
+        ? `Project request accepted as ${promotion.identifier} and moved to inquiry`
+        : 'Project request accepted and moved to inquiry',
     };
   }
 
@@ -141,6 +154,14 @@ export class NotificationController {
     if (!notification.projectRequestId) {
       throw new BadRequestException('No project request linked to this notification');
     }
+
+    // Record the decline on the promotion before the request is hidden, so
+    // the submission stays on the promotion's history.
+    await this.promotionSubmissions.decide(
+      notification.projectRequestId,
+      'DECLINE',
+      user.id,
+    );
 
     // Soft-delete or cancel the project request
     await this.prisma.projectRequest.update({

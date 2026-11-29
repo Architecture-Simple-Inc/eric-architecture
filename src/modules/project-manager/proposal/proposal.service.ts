@@ -23,6 +23,7 @@ import {
   ProposalType,
   AmendmentStatus,
 } from '@prisma/client';
+import { pricingSummary } from 'src/modules/promotions/promotion-pricing';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { TX_OPTIONS } from 'src/common/prisma-transaction';
 import { MailerService } from 'src/utils/email/email.service';
@@ -493,6 +494,12 @@ export class ProposalService {
         projectRequest: {
           select: {
             id: true,
+            // The promotion the project was accepted under and the exact
+            // terms the client acknowledged, preserved for the contract.
+            promotionStatus: true,
+            promotionIdentifier: true,
+            promotion: { select: { code: true, name: true } },
+            promotionTermsVersion: { select: { version: true, text: true } },
             projectName: true,
             status: true,
             clientFirstName: true,
@@ -1261,6 +1268,104 @@ export class ProposalService {
   //   };
   // }
 
+  /**
+   * Apply (or remove, with null) the promotional discount on a draft
+   * contract. The architect enters the dollar amount: the client chose to have
+   * the architect match the promotion by hand rather than reprice
+   * automatically, and the screen suggests what the offer works out to.
+   * Sending the proposal is the architect's approval of the final fee, so the
+   * discount is locked once it has gone out — and kept after the promotion
+   * itself ends.
+   */
+  async setPromotionDiscount(
+    id: string,
+    discount: number | null,
+    user: User,
+  ) {
+    if (!this.canManage(user)) {
+      throw new ForbiddenException('Access denied');
+    }
+    const proposal = await this.prisma.proposal.findUnique({
+      where: { id },
+      include: {
+        services: { select: { amount: true } },
+        projectRequest: {
+          select: {
+            promotionStatus: true,
+            promotionIdentifier: true,
+            promotion: {
+              select: {
+                id: true,
+                name: true,
+                type: true,
+                pricingType: true,
+                pricingValue: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!proposal) throw new NotFoundException('Proposal not found');
+    if (proposal.proposalType !== ProposalType.NORMAL) {
+      throw new BadRequestException(
+        'Promotions apply to the original contract only, not to amendments.',
+      );
+    }
+    if (proposal.status !== ProposalStatus.DRAFT) {
+      throw new BadRequestException(
+        'The fee is fixed once the proposal has been sent.',
+      );
+    }
+
+    if (discount === null) {
+      await this.prisma.proposal.update({
+        where: { id },
+        data: {
+          promotionId: null,
+          promotionIdentifier: null,
+          promotionLabel: null,
+          promotionDiscount: null,
+        },
+      });
+      await this.recalculateTotals(id);
+      return this.findOneWithFullData(id, user);
+    }
+
+    const request = proposal.projectRequest;
+    if (!request.promotion || request.promotionStatus !== 'ACCEPTED') {
+      throw new BadRequestException(
+        'Only a project accepted under a promotion can receive its discount.',
+      );
+    }
+    const subtotal = proposal.services.reduce(
+      (sum, s) => sum + Number(s.amount || 0),
+      0,
+    );
+    if (!(subtotal > 0)) {
+      throw new BadRequestException('Add the services and their fees first.');
+    }
+    const amount = Math.round(Number(discount) * 100) / 100;
+    if (!(amount > 0) || amount > subtotal) {
+      throw new BadRequestException(
+        `The discount must be between $0.01 and the $${subtotal.toFixed(2)} services fee.`,
+      );
+    }
+
+    const promo = request.promotion;
+    await this.prisma.proposal.update({
+      where: { id },
+      data: {
+        promotionId: promo.id,
+        promotionIdentifier: request.promotionIdentifier,
+        promotionLabel: `${promo.name} — ${pricingSummary(promo.type, promo.pricingType, Number(promo.pricingValue))}`,
+        promotionDiscount: amount,
+      },
+    });
+    await this.recalculateTotals(id);
+    return this.findOneWithFullData(id, user);
+  }
+
   async update(id: string, dto: UpdateProposalDto, user: User) {
     if (!this.canManage(user)) {
       throw new ForbiddenException('Access denied');
@@ -1686,7 +1791,13 @@ export class ProposalService {
       }, 0);
     }
 
-    const afterCredits = subtotal - creditsTotal;
+    // The promotional discount comes off the architectural services fee,
+    // never below zero — the same basis the phase payments are charged on.
+    const promotionDiscount = Math.min(
+      Number(proposal.promotionDiscount || 0),
+      Math.max(0, subtotal - creditsTotal),
+    );
+    const afterCredits = subtotal - creditsTotal - promotionDiscount;
     const taxRate = Number(proposal.taxRate || 0);
     const taxAmount = (afterCredits * taxRate) / 100;
     const totalAmount = afterCredits + taxAmount;

@@ -29,6 +29,7 @@ import {
   ApproveServiceDto,
 } from './dto/service-approval.dto';
 import { ReorderServicesDto } from './dto/reorder-services.dto';
+import { PromotionDiscountDto } from './dto/promotion-discount.dto';
 
 @Controller('proposals')
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -88,6 +89,25 @@ export class ProposalController {
     @CurrentUser() user: client.User,
   ) {
     return this.proposalService.update(id, updateProposalDto, user);
+  }
+
+  /** Apply the promotional discount to a draft contract; `null` removes it. */
+  @Patch(':id/promotion-discount')
+  @Roles(
+    client.UserRole.SUPER_ADMIN,
+    client.UserRole.ADMIN,
+    client.UserRole.PROJECT_MANAGER,
+  )
+  setPromotionDiscount(
+    @Param('id') id: string,
+    @Body() dto: PromotionDiscountDto,
+    @CurrentUser() user: client.User,
+  ) {
+    return this.proposalService.setPromotionDiscount(
+      id,
+      dto.discount ?? null,
+      user,
+    );
   }
 
   @Post(':id/services')

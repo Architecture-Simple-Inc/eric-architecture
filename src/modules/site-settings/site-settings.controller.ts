@@ -11,6 +11,7 @@ import {
   SiteSettingsService,
   parseTimeToMinutes,
   normaliseWeekdays,
+  isValidTimeZone,
 } from './site-settings.service';
 import { JwtAuthGuard } from 'src/common/guards/auth.guard';
 import { RolesGuard } from 'src/common/guards/roles.guard';
@@ -130,6 +131,71 @@ export class SiteSettingsController {
       days: normalisedDays,
     });
     return { success: true, data: hours };
+  }
+
+  // ── Business time zone ─────────────────────────────────────────────────
+  // Public: offer pages show promotion end times in it.
+
+  @Get('business-timezone')
+  async getBusinessTimezone() {
+    const timeZone = await this.siteSettingsService.getBusinessTimezone();
+    return { success: true, data: { timeZone } };
+  }
+
+  @Patch('business-timezone')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(client.UserRole.SUPER_ADMIN, client.UserRole.ADMIN)
+  async updateBusinessTimezone(@Body('timeZone') timeZone: string) {
+    const zone = String(timeZone ?? '').trim();
+    if (!isValidTimeZone(zone)) {
+      throw new BadRequestException(
+        'Choose a valid time zone, e.g. America/Los_Angeles.',
+      );
+    }
+    const saved = await this.siteSettingsService.setBusinessTimezone(zone);
+    return { success: true, data: { timeZone: saved } };
+  }
+
+  // ── Google review requests ─────────────────────────────────────────────
+
+  @Get('review-requests')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(
+    client.UserRole.SUPER_ADMIN,
+    client.UserRole.ADMIN,
+    client.UserRole.PROJECT_MANAGER,
+  )
+  async getReviewRequestSettings() {
+    const data = await this.siteSettingsService.getReviewRequestSettings();
+    return { success: true, data };
+  }
+
+  @Patch('review-requests')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(client.UserRole.SUPER_ADMIN, client.UserRole.ADMIN)
+  async updateReviewRequestSettings(
+    @Body('googleReviewUrl') googleReviewUrl?: string,
+    @Body('autoSend') autoSend?: boolean,
+  ) {
+    if (googleReviewUrl !== undefined) {
+      const trimmed = String(googleReviewUrl ?? '').trim();
+      // Empty clears it; otherwise it must be a real https link, or every
+      // review email would carry a dead button.
+      if (trimmed && !/^https:\/\/[^\s]+$/i.test(trimmed)) {
+        throw new BadRequestException(
+          'Enter the full Google review link, starting with https://',
+        );
+      }
+      googleReviewUrl = trimmed;
+    }
+    if (autoSend !== undefined && typeof autoSend !== 'boolean') {
+      throw new BadRequestException('autoSend must be true or false');
+    }
+    const data = await this.siteSettingsService.setReviewRequestSettings({
+      googleReviewUrl,
+      autoSend,
+    });
+    return { success: true, data };
   }
 
   // ── YouTube channel ────────────────────────────────────────────────────

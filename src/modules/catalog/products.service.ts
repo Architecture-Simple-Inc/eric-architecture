@@ -10,6 +10,10 @@ import {
   ProductStatus,
   ShopItemType,
 } from '@prisma/client';
+import {
+  ShopOffer,
+  ShopPromotionsService,
+} from '../promotions/shop-promotions.service';
 import slugify from 'slugify';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CloudinaryStrategy } from 'src/upload/strategies/cloudinary.strategy';
@@ -24,6 +28,7 @@ import {
   CATALOG_FOLDERS,
   DEFAULT_PLAN_LICENSE_TEXT,
   defaultFulfillment,
+  licenseRequired,
 } from './catalog.constants';
 
 /**
@@ -73,6 +78,7 @@ export class ProductsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly cloudinary: CloudinaryStrategy,
+    private readonly shopPromotions: ShopPromotionsService,
   ) {}
 
   // ───────────────────────────────────────────── Storefront
@@ -91,7 +97,8 @@ export class ProductsService {
       orderBy: this.orderBy(query.sort, query.featured),
       select: PUBLIC_PRODUCT_SELECT,
     });
-    return products.map((p) => this.toPublic(p));
+    const offers = await this.shopPromotions.offersFor(products);
+    return products.map((p) => this.toPublic(p, offers.get(p.id)));
   }
 
   async getPublic(slugOrId: string) {
@@ -104,27 +111,52 @@ export class ProductsService {
       select: PUBLIC_PRODUCT_SELECT,
     });
     if (!product) throw new NotFoundException('Product not found');
-    return this.toPublic(product);
+    const offers = await this.shopPromotions.offersFor([product]);
+    return this.toPublic(product, offers.get(product.id));
   }
 
   private toPublic(
     product: Prisma.ProductGetPayload<{ select: typeof PUBLIC_PRODUCT_SELECT }>,
+    offer?: ShopOffer,
   ) {
     const isPhysical = product.fulfillment === ProductFulfillment.PHYSICAL;
     const variants = product.variants.map(({ inventory, ...v }) => ({
       ...v,
       inStock: !isPhysical || inventory > 0,
     }));
+    const needsLicense = licenseRequired(
+      product.itemType,
+      product.requiresLicense,
+    );
     return {
       ...product,
       price: Number(product.price),
-      licenseText: product.requiresLicense
+      requiresLicense: needsLicense,
+      licenseText: needsLicense
         ? product.licenseText || DEFAULT_PLAN_LICENSE_TEXT
         : null,
       variants,
       inStock: !isPhysical || variants.some((v) => v.inStock),
       sizes: uniq(variants.map((v) => v.size)),
       colors: uniq(variants.map((v) => v.color)),
+      // The live Shop promotion, while it has units at the offer price. The
+      // price charged is still decided at checkout, never from this.
+      promotion:
+        offer && (offer.remaining === null || offer.remaining > 0)
+          ? {
+              code: offer.code,
+              title: offer.title,
+              summary: offer.summary,
+              regularPrice: offer.regularCents / 100,
+              promotionalPrice: offer.promoCents / 100,
+              endsAt: offer.endsAt,
+              limitedQuantity: offer.remaining !== null,
+              allowCodeStacking: offer.allowCodeStacking,
+              termsText: offer.termsText,
+              termsVersion: offer.termsVersion,
+              detailsUrl: `/offers/${encodeURIComponent(offer.code)}`,
+            }
+          : null,
     };
   }
 
@@ -172,8 +204,10 @@ export class ProductsService {
 
   async create(dto: CreateProductDto, userId: string) {
     const fulfillment = dto.fulfillment ?? defaultFulfillment(dto.itemType);
-    const requiresLicense =
-      dto.requiresLicense ?? dto.itemType === ShopItemType.PLANS;
+    const requiresLicense = licenseRequired(
+      dto.itemType,
+      dto.requiresLicense ?? false,
+    );
 
     const product = await this.prisma.product.create({
       data: {
@@ -214,7 +248,10 @@ export class ProductsService {
     const fulfillment =
       dto.fulfillment ??
       (dto.itemType ? defaultFulfillment(dto.itemType) : existing.fulfillment);
-    const requiresLicense = dto.requiresLicense ?? existing.requiresLicense;
+    const requiresLicense = licenseRequired(
+      itemType,
+      dto.requiresLicense ?? existing.requiresLicense,
+    );
     const status = dto.status ?? existing.status;
 
     if (status === ProductStatus.ACTIVE) {

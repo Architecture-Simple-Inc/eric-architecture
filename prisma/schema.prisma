@@ -342,6 +342,7 @@ model User {
   // ── Catalog (Shop + From the Studio) ──
   createdProducts              Product[]            @relation("CreatedProducts")
   studioVideos                 StudioVideo[]        @relation("CreatedStudioVideos")
+  createdPromotions            Promotion[]          @relation("CreatedPromotions")
   shopOrders                   ShopOrder[]          @relation("CustomerShopOrders")
   reviewedShopRefunds          ShopRefundRequest[]  @relation("ReviewedShopRefunds")
   shopExpenses                 ShopExpense[]        @relation("CreatedShopExpenses")
@@ -775,6 +776,24 @@ model ProjectRequest {
   invoices             Invoice[]
   attachments          ProjectAttachment[]
   documents            ProjectDocument[]
+  reviewRequest        ReviewRequest?
+
+  // ── Promotion ──────────────────────────────────────────────────────────
+  // Set when the request came in through an architectural promotion. The
+  // association is kept whatever the decision, so pending and declined
+  // submissions stay on the promotion's record; only an accepted one is
+  // numbered (FOUNDING20-001), in acceptance order.
+  promotionId              String?
+  promotion                Promotion?                @relation(fields: [promotionId], references: [id], onDelete: SetNull)
+  promotionStatus          PromotionSubmissionStatus?
+  /// The exact terms the applicant acknowledged.
+  promotionTermsVersionId  String?
+  promotionTermsVersion    PromotionTermsVersion?    @relation(fields: [promotionTermsVersionId], references: [id], onDelete: SetNull)
+  promotionTermsAcceptedAt DateTime?
+  promotionSequence        Int?
+  promotionIdentifier      String?                   @unique
+  promotionDecidedAt       DateTime?
+  promotionDecidedById     String?
 
   @@index([email])
   @@index([status])
@@ -784,6 +803,8 @@ model ProjectRequest {
   @@index([isArchived])
   @@index([assignedManagerId])
   @@index([inquiryStatus])
+  @@unique([promotionId, promotionSequence])
+  @@index([promotionId, promotionStatus])
   @@map("project_requests")
 }
 
@@ -997,6 +1018,16 @@ model Proposal {
   
   amendmentRequests AmendmentRequest[]
   linkedAmendment   AmendmentRequest?  @relation("AmendmentProposalLink")
+
+  /// Promotional discount on the architectural services fee, applied by the
+  /// architect before sending (sending is the fee approval). Spread across
+  /// the phases in proportion to each phase's fee. Kept after the promotion
+  /// ends: the agreed price is the agreed price.
+  promotionId         String?
+  promotion           Promotion? @relation(fields: [promotionId], references: [id], onDelete: SetNull)
+  promotionIdentifier String?
+  promotionLabel      String?
+  promotionDiscount   Decimal?   @db.Decimal(10, 2)
   // amendmentRequest  AmendmentRequest?
 
   @@index([userId])
@@ -1885,6 +1916,7 @@ model Product {
   variants   ProductVariant[]
   files      ProductFile[]
   orderItems ShopOrderItem[]
+  promotions Promotion[]
 
   /// Removing a product hides it everywhere but keeps the row, so past orders,
   /// receipts and reports still resolve it.
@@ -2008,6 +2040,11 @@ model ShopOrder {
   discountCode     DiscountCode? @relation(fields: [discountCodeId], references: [id], onDelete: SetNull)
   discountCodeText String?
 
+  /// What Shop promotions took off the regular prices. Already reflected in
+  /// `subtotal` (lines are priced at the promotional price), so it is
+  /// reported, never subtracted again.
+  promotionDiscountTotal Decimal @default(0) @db.Decimal(10, 2)
+
   stripePaymentIntentId  String? @unique
   stripeTaxCalculationId String?
   stripeTaxTransactionId String?
@@ -2067,11 +2104,23 @@ model ShopOrderItem {
   licenseAcceptedAt DateTime?
   licenseText       String?   @db.Text
 
+  /// Bought at a Shop promotion's price. `unitPrice` is what was charged;
+  /// `regularUnitPrice` and `promotionDiscount` (the line's total saving)
+  /// record what the promotion took off, and the terms are copied as the
+  /// buyer saw them — none of it changes when the promotion does.
+  promotionId        String?
+  promotion          Promotion? @relation(fields: [promotionId], references: [id], onDelete: SetNull)
+  promotionCode      String?
+  regularUnitPrice   Decimal?   @db.Decimal(10, 2)
+  promotionDiscount  Decimal    @default(0) @db.Decimal(10, 2)
+  promotionTermsText String?    @db.Text
+
   downloadCount     Int       @default(0)
   firstDownloadedAt DateTime?
 
   @@index([orderId])
   @@index([productId])
+  @@index([promotionId])
   @@map("shop_order_items")
 }
 
@@ -2199,4 +2248,177 @@ model StudioVideo {
   @@index([category])
   @@index([displayOrder])
   @@map("studio_videos")
+}
+
+// ──────────────────────────────────────────────────────────────
+// Google Review Requests – one per project, sent when the architect marks the
+// contract COMPLETED. The unique projectRequestId is what guarantees the
+// automatic email goes out once only; manual resends update the same row.
+// ──────────────────────────────────────────────────────────────
+enum ReviewRequestStatus {
+  SENDING
+  SENT
+  FAILED
+}
+
+model ReviewRequest {
+  id String @id @default(uuid())
+
+  projectRequestId String         @unique
+  projectRequest   ProjectRequest @relation(fields: [projectRequestId], references: [id], onDelete: Cascade)
+
+  recipientEmail String
+  recipientName  String?
+  /// The promotion the project came in through, if any (for reporting).
+  promotionId    String?
+
+  status    ReviewRequestStatus @default(SENDING)
+  error     String?             @db.Text
+  reviewUrl String?
+
+  firstSentAt  DateTime?
+  lastSentAt   DateTime?
+  resendCount  Int       @default(0)
+  lastSentById String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@map("review_requests")
+}
+
+// ──────────────────────────────────────────────────────────────
+// Promotions – one homepage promotional space, two kinds of offer.
+//
+// ARCHITECTURAL promotions bring projects in through the New Project form;
+// only architect-accepted projects count toward a quantity limit. SHOP
+// promotions reprice one product. Each uses exactly one limit: a quantity or
+// a date range. Rows are never deleted once published — ending, closing and
+// archiving keep every count, identifier and term for the record.
+//
+// Which promotion is on the homepage is a single SiteSettings value
+// (homepage_featured_promotion_id), so there can only ever be one.
+// ──────────────────────────────────────────────────────────────
+enum PromotionType {
+  ARCHITECTURAL
+  SHOP
+}
+
+enum PromotionStatus {
+  DRAFT
+  SCHEDULED
+  ACTIVE
+  /// Closed to new submissions/purchases: quantity reached or ended by hand.
+  CLOSED
+  /// Date range ran out.
+  EXPIRED
+}
+
+enum PromotionPricingType {
+  FIXED_PRICE
+  PERCENT_OFF
+  AMOUNT_OFF
+}
+
+enum PromotionLimitType {
+  QUANTITY
+  DATE_RANGE
+}
+
+model Promotion {
+  id String @id @default(uuid())
+
+  /// Upper-case handle, e.g. FOUNDING20. Prefixes acceptance identifiers
+  /// (FOUNDING20-001) and appears in links, so it is fixed once published.
+  code String @unique
+  /// Internal name for the dashboard.
+  name String
+  type PromotionType
+
+  status          PromotionStatus @default(DRAFT)
+  /// Architectural only: every submission received before closing has been
+  /// decided. Distinct from CLOSED, which only stops new submissions.
+  reviewComplete  Boolean         @default(false)
+  closedReason    String?
+  publishedAt     DateTime?
+  closedAt        DateTime?
+  archivedAt      DateTime?
+
+  // Homepage content
+  title       String
+  description String  @db.Text
+  ctaLabel    String
+  imageUrl      String?
+  imagePublicId String?
+  imageWidth    Int?
+  imageHeight   Int?
+  /// { wide?: CropRect, tall?: CropRect } — desktop and mobile crops.
+  imageCrop     Json?
+
+  // Pricing
+  pricingType  PromotionPricingType
+  pricingValue Decimal              @db.Decimal(10, 2)
+  /// Shop only: whether discount codes may be applied on top.
+  allowCodeStacking Boolean @default(false)
+
+  // Limit: exactly one of quantity or date range
+  limitType     PromotionLimitType
+  quantityLimit Int?
+  /// Publication time for either limit type; the range start for DATE_RANGE.
+  startsAt      DateTime?
+  endsAt        DateTime?
+
+  /// Detailed rules shown behind "View Offer Details". Versioned on publish.
+  termsText String @db.Text
+
+  /// Shop only: the product the promotion reprices.
+  productId String?
+  product   Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  // Tracking. Never reset — switching the homepage feature leaves these alone.
+  acceptedCount Int @default(0)
+  unitsSold     Int @default(0)
+  /// Next acceptance number to hand out (FOUNDING20-<nextSequence>).
+  nextSequence  Int @default(1)
+
+  termsVersions PromotionTermsVersion[]
+  submissions   ProjectRequest[]
+  proposals     Proposal[]
+  orderItems    ShopOrderItem[]
+
+  createdById String
+  createdBy   User   @relation("CreatedPromotions", fields: [createdById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([type])
+  @@index([productId])
+  @@index([archivedAt])
+  @@map("promotions")
+}
+
+/// An immutable copy of a promotion's terms. Applicants and buyers are tied
+/// to the exact version they saw, so editing the terms later never changes
+/// what someone already agreed to.
+model PromotionTermsVersion {
+  id          String    @id @default(uuid())
+  promotionId String
+  promotion   Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  version     Int
+  text        String    @db.Text
+  createdAt   DateTime  @default(now())
+
+  acknowledgedBy ProjectRequest[]
+
+  @@unique([promotionId, version])
+  @@map("promotion_terms_versions")
+}
+
+enum PromotionSubmissionStatus {
+  PENDING_REVIEW
+  ACCEPTED
+  DECLINED
 }

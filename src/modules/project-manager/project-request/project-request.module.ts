@@ -6,6 +6,8 @@ import { PrismaModule } from 'src/prisma/prisma.module';
 import { NotificationModule } from 'src/modules/notification/notification.module';
 import { PaymentModule } from 'src/modules/payment/payment.module';
 import { SiteSettingsModule } from 'src/modules/site-settings/site-settings.module';
+import { ReviewRequestModule } from '../review-request/review-request.module';
+import { PromotionsModule } from 'src/modules/promotions/promotions.module';
 
 
 @Module({
@@ -15,6 +17,8 @@ import { SiteSettingsModule } from 'src/modules/site-settings/site-settings.modu
     NotificationModule,
     PaymentModule,
     SiteSettingsModule,
+    ReviewRequestModule,
+    PromotionsModule,
   ],
   controllers: [ProjectRequestController],
   providers: [ProjectRequestService],

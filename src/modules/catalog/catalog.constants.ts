@@ -20,6 +20,20 @@ export const DEFAULT_PLAN_LICENSE_TEXT = [
   'Unless otherwise specified, shop plans are generic, not site-specific, and do not include project-specific professional services. Purchasers must obtain all professional review, adaptation, engineering, permits, approvals, and other services legally required for their projects.',
 ].join('\n\n');
 
+/**
+ * Whether buying this item means accepting the single-construction-use plan
+ * license. Plans always do; merchandise never does (whatever the flag says —
+ * a T-shirt has nothing to license); other digital items follow the flag.
+ */
+export function licenseRequired(
+  itemType: ShopItemType,
+  requiresLicense: boolean,
+): boolean {
+  if (itemType === ShopItemType.PLANS) return true;
+  if (itemType === ShopItemType.MERCHANDISE) return false;
+  return requiresLicense;
+}
+
 export function defaultFulfillment(itemType: ShopItemType): ProductFulfillment {
   return itemType === ShopItemType.MERCHANDISE
     ? ProductFulfillment.PHYSICAL

@@ -109,6 +109,21 @@ export class PaymentService {
       );
     }
 
+    // What is charged is decided here, from the contract, not taken from the
+    // request. The browser's figure used to go straight to Stripe, so a
+    // tampered request could pay any amount for a phase — and a promotional
+    // discount has to be honoured the same way whatever the page sent.
+    const amount = await this.expectedChargeAmount(
+      dto.proposalId,
+      paymentType,
+      dto.stageId || null,
+    );
+    if (Math.abs(amount - Number(dto.amount)) > 0.005) {
+      this.logger.warn(
+        `Checkout for proposal ${dto.proposalId} sent ${dto.amount}; charging the contract amount ${amount}`,
+      );
+    }
+
     // Create the payment record first
     const payment = await this.prisma.payment.create({
       data: {
@@ -117,7 +132,7 @@ export class PaymentService {
         proposalId: dto.proposalId,
         stageId: dto.stageId || null,
         stageName: dto.stageName || null,
-        amount: dto.amount,
+        amount,
         paymentType,
         paymentStatus: PaymentStatus.PENDING,
       },
@@ -125,7 +140,7 @@ export class PaymentService {
 
     // Create Stripe checkout session
     const session = await this.stripeService.createCheckoutSession({
-      amount: dto.amount,
+      amount,
       projectName: dto.projectName,
       stageName: dto.stageName,
       paymentType: dto.paymentType,
@@ -315,9 +330,93 @@ export class PaymentService {
   private sumOfServices(
     services: { amount: unknown }[],
     storedTotal: unknown,
+    discount: unknown = 0,
   ): number {
     if (!services?.length) return Number(storedTotal || 0);
-    return services.reduce((sum, s) => sum + Number(s.amount || 0), 0);
+    return this.discountedServiceAmounts(services, discount).reduce(
+      (sum, a) => sum + a,
+      0,
+    );
+  }
+
+  /**
+   * Each service line's fee after the contract's promotional discount,
+   * spread in proportion to the line's share of the fee and rounded to the
+   * cent, with the last line absorbing the rounding so the lines add up to
+   * exactly the discounted fee. With no discount the lines are unchanged.
+   */
+  discountedServiceAmounts(
+    services: { amount: unknown }[],
+    discount: unknown,
+  ): number[] {
+    const cents = services.map((s) => Math.round(Number(s.amount || 0) * 100));
+    const total = cents.reduce((a, b) => a + b, 0);
+    const off = Math.min(Math.round(Number(discount || 0) * 100), total);
+    if (!(off > 0) || !(total > 0)) return cents.map((c) => c / 100);
+
+    let remaining = off;
+    return cents.map((c, i) => {
+      const share =
+        i === cents.length - 1 ? remaining : Math.round((off * c) / total);
+      const taken = Math.min(share, c, remaining);
+      remaining -= taken;
+      return (c - taken) / 100;
+    });
+  }
+
+  /**
+   * The amount a checkout must charge: the whole contract for a lump sum,
+   * else the one phase (base contract: the stage at that position; amendment:
+   * the service line itself, which is how its installments are keyed).
+   */
+  private async expectedChargeAmount(
+    proposalId: string,
+    paymentType: PaymentType,
+    stageId: string | null,
+  ): Promise<number> {
+    const proposal = await this.prisma.proposal.findUnique({
+      where: { id: proposalId },
+      select: {
+        projectRequestId: true,
+        proposalType: true,
+        totalAmount: true,
+        promotionDiscount: true,
+        services: { select: { id: true, amount: true }, orderBy: { order: 'asc' } },
+      },
+    });
+    if (!proposal) throw new NotFoundException('Proposal not found');
+
+    const amounts = this.discountedServiceAmounts(
+      proposal.services,
+      proposal.promotionDiscount,
+    );
+    let amount: number;
+    if (paymentType === PaymentType.LUMP_SUM || !stageId) {
+      amount = this.sumOfServices(
+        proposal.services,
+        proposal.totalAmount,
+        proposal.promotionDiscount,
+      );
+    } else if (proposal.proposalType === ProposalType.AMENDMENT) {
+      const idx = proposal.services.findIndex((s) => s.id === stageId);
+      if (idx < 0) throw new BadRequestException('Unknown amendment phase.');
+      amount = amounts[idx];
+    } else {
+      const stages = await this.prisma.projectStage.findMany({
+        where: { projectRequestId: proposal.projectRequestId },
+        orderBy: { order: 'asc' },
+        select: { id: true },
+      });
+      const idx = stages.findIndex((st) => st.id === stageId);
+      if (idx < 0) throw new BadRequestException('Unknown phase.');
+      amount = amounts[idx] ?? 0;
+    }
+
+    amount = Math.round(amount * 100) / 100;
+    if (!(amount > 0)) {
+      throw new BadRequestException('There is nothing to pay for this item.');
+    }
+    return amount;
   }
 
   /**
@@ -377,6 +476,7 @@ export class PaymentService {
         paymentMethod: true,
         paymentType: true,
         totalAmount: true,
+        promotionDiscount: true,
         services: {
           select: { id: true, name: true, amount: true, order: true },
           orderBy: { order: 'asc' },
@@ -422,11 +522,16 @@ export class PaymentService {
         .map(p => p.stageId),
     );
 
+    // Phase prices after any promotional discount — the same figures the Pay
+    // buttons are charged at (see expectedChargeAmount).
+    const phaseAmounts = proposal
+      ? this.discountedServiceAmounts(proposal.services, proposal.promotionDiscount)
+      : [];
+
     // Build payment status per stage
     const stagePaymentStatus = stages.map((stage, idx) => {
       // Find corresponding service for pricing
-      const service = proposal?.services?.[idx];
-      const amount = service ? Number(service.amount) : 0;
+      const amount = phaseAmounts[idx] ?? 0;
 
       // Deliverables need both halves: the phase has to be finished AND paid
       // for. Payment alone would expose folders for unfinished phases;
@@ -556,7 +661,14 @@ export class PaymentService {
       // Same basis as the amendments above: what the Pay buttons will actually
       // charge, so the contract header and its phases reconcile.
       totalAmount: proposal
-        ? this.sumOfServices(proposal.services, proposal.totalAmount)
+        ? this.sumOfServices(
+            proposal.services,
+            proposal.totalAmount,
+            proposal.promotionDiscount,
+          )
+        : 0,
+      promotionDiscount: proposal?.promotionDiscount
+        ? Number(proposal.promotionDiscount)
         : 0,
       // Paired with totalAmount above, which is the base contract only.
       totalPaid: baseProposalPayments.reduce((sum, p) => sum + Number(p.amount), 0),

@@ -144,6 +144,19 @@ export class StripeService {
     }
   }
 
+  /** A PaymentIntent's current status, or null if it could not be read. */
+  async getPaymentIntentStatus(id: string): Promise<string | null> {
+    try {
+      const intent = await this.stripe.paymentIntents.retrieve(id);
+      return intent.status;
+    } catch (err) {
+      this.logger.warn(
+        `Could not read PaymentIntent ${id}: ${(err as Error).message}`,
+      );
+      return null;
+    }
+  }
+
   /**
    * Stripe's processing fee for a succeeded PaymentIntent, in cents, read from
    * its charge's balance transaction. Null when Stripe has not settled it yet.

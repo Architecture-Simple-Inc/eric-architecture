@@ -30,6 +30,8 @@ import { UpdateClientDetailsDto } from './dto/update-client-details.dto';
 import { NotificationService } from 'src/modules/notification/notification.service';
 import { clientProjectLink, staffProjectLink } from 'src/common/notification-links';
 import { PaymentService } from 'src/modules/payment/payment.service';
+import { ReviewRequestService } from '../review-request/review-request.service';
+import { PromotionSubmissionsService } from 'src/modules/promotions/promotion-submissions.service';
 import {
   SiteSettingsService,
   parseTimeToMinutes,
@@ -170,6 +172,8 @@ export class ProjectRequestService {
     private notificationService: NotificationService,
     private paymentService: PaymentService,
     private siteSettings: SiteSettingsService,
+    private reviewRequests: ReviewRequestService,
+    private promotionSubmissions: PromotionSubmissionsService,
   ) { }
 
   private canManageRequests(user: User): boolean {
@@ -292,6 +296,7 @@ export class ProjectRequestService {
               avatar: true,
             },
           },
+          promotion: { select: { code: true, name: true } },
           assignedManager: {
             select: {
               id: true,
@@ -385,6 +390,7 @@ export class ProjectRequestService {
             role: true,
           },
         },
+        promotion: { select: { code: true, name: true } },
         assignedManager: {
           select: {
             id: true,
@@ -829,6 +835,14 @@ export class ProjectRequestService {
       await this.sendStatusChangeEmail(updated, dto.notes);
     }
 
+    // Completed / Contract Closed: invite the client to leave a Google review.
+    // Not awaited — the email must never hold up or undo the status change,
+    // and the service records its own outcome (and refuses a second
+    // automatic send for the same project).
+    if (isCompleting && request.status !== RequestStatus.COMPLETED) {
+      void this.reviewRequests.sendAutomatic(id);
+    }
+
     this.logger.log(
       `Request ${id} status changed to ${dto.status} by ${user.email}`,
     );
@@ -1221,6 +1235,7 @@ export class ProjectRequestService {
               avatar: true,
             },
           },
+          promotion: { select: { code: true, name: true } },
           assignedManager: {
             select: {
               id: true,
@@ -2230,6 +2245,7 @@ export class ProjectRequestService {
           user: {
             select: { id: true, name: true, email: true, avatar: true },
           },
+          promotion: { select: { code: true, name: true } },
           assignedManager: {
             select: { id: true, name: true, email: true, avatar: true },
           },
@@ -2284,6 +2300,7 @@ export class ProjectRequestService {
         user: {
           select: { id: true, name: true, email: true, avatar: true },
         },
+        promotion: { select: { code: true, name: true } },
         assignedManager: {
           select: { id: true, name: true, email: true, avatar: true },
         },
@@ -2325,6 +2342,7 @@ export class ProjectRequestService {
       },
       orderBy: { createdAt: 'desc' },
       include: {
+        promotion: { select: { code: true, name: true } },
         assignedManager: {
           select: { id: true, name: true, email: true, avatar: true },
         },
@@ -2460,10 +2478,20 @@ export class ProjectRequestService {
         );
       }
 
+      // Accepting the inquiry is accepting the project — under its promotion
+      // too, when it came in through one.
+      const promotion = await this.promotionSubmissions.decide(
+        id,
+        'ACCEPT',
+        staff.id,
+      );
+
       this.logger.log(`Inquiry ${id} ACCEPTED by ${staff.email}`);
       return {
         success: true,
-        message: 'Inquiry accepted. A signup invitation has been emailed to the client.',
+        message: promotion?.identifier
+          ? `Inquiry accepted as ${promotion.identifier}. A signup invitation has been emailed to the client.${promotion.limitReached ? ` ${promotion.promotionName} has reached its target and is now closed to new submissions.` : ''}`
+          : 'Inquiry accepted. A signup invitation has been emailed to the client.',
         data: updated,
       };
     }
@@ -2520,6 +2548,8 @@ export class ProjectRequestService {
       }
     }
 
+    await this.promotionSubmissions.decide(id, 'DECLINE', staff.id);
+
     const updated = await this.prisma.projectRequest.update({
       where: { id },
       data: {
@@ -2550,6 +2580,64 @@ export class ProjectRequestService {
         : 'Inquiry declined. The client has been emailed.',
       data: updated,
     };
+  }
+
+  /**
+   * Accept or decline a promotional submission from the project's Promotion
+   * card. Account-less inquiries still awaiting a decision go through the
+   * inquiry Accept/Decline, which decides the promotion with it — so there is
+   * one decision, not two that could disagree.
+   */
+  async decidePromotion(
+    id: string,
+    decision: 'ACCEPT' | 'DECLINE',
+    staff: User,
+  ) {
+    if (!this.canManageRequests(staff)) {
+      throw new ForbiddenException('Access denied');
+    }
+    if (decision !== 'ACCEPT' && decision !== 'DECLINE') {
+      throw new BadRequestException('decision must be ACCEPT or DECLINE');
+    }
+    const request = await this.prisma.projectRequest.findUnique({
+      where: { id, deletedAt: null },
+      select: { inquiryStatus: true, promotionStatus: true },
+    });
+    if (!request) throw new NotFoundException('Project not found');
+    if (!request.promotionStatus) {
+      throw new BadRequestException('This project was not submitted under a promotion.');
+    }
+    if (request.inquiryStatus === 'AWAITING_DECISION') {
+      return this.decideInquiry(id, decision, staff);
+    }
+
+    const result = await this.promotionSubmissions.decide(id, decision, staff.id);
+    if (!result) {
+      throw new BadRequestException('This promotional submission has already been decided.');
+    }
+    if (decision === 'ACCEPT') {
+      // Same effect as accepting from the notification: the request moves on.
+      await this.prisma.projectRequest.update({
+        where: { id },
+        data: { isApproved: true },
+      });
+    }
+    return {
+      success: true,
+      message:
+        result.decision === 'ACCEPTED'
+          ? `Accepted as ${result.identifier}.${result.limitReached ? ` ${result.promotionName} has reached its target and is now closed to new submissions.` : ''}`
+          : 'Declined. The submission stays on the promotion record.',
+      data: result,
+    };
+  }
+
+  /** The promotion panel on a project: offer, decision, number and agreed terms. */
+  async getPromotionForProject(id: string, user: User) {
+    if (!(await this.isAssignedToProject(id, user)) && !this.isReadOnlyStaff(user)) {
+      throw new ForbiddenException('Access denied to this project');
+    }
+    return this.promotionSubmissions.forProject(id);
   }
 
   /**
