@@ -183,7 +183,10 @@ export class ProjectRequestService {
         throw new BadRequestException('Consultation fee payment is required');
       }
 
-      await this.paymentService.verifyConsultationPayment(dto.paymentIntentId, userId);
+      // PROCESSING for a bank payment still clearing: the inquiry goes
+      // ahead, and the webhook marks the fee PAID (or FAILED) once it settles.
+      const consultationPaymentStatus =
+        await this.paymentService.verifyConsultationPayment(dto.paymentIntentId, userId);
       
       const projectData = dto.projectLocationSameAsClient
         ? {
@@ -239,6 +242,7 @@ export class ProjectRequestService {
           ...buildMeetingAddress(dto),
           additionalNotes: dto.additionalNotes?.trim(),
           consultationPaymentId: dto.paymentIntentId,
+          consultationPaymentStatus,
           userId: userId || null,
           status: StatusEnum.PENDING,
           isApproved: false, // Requires approval from PM/Admin
@@ -292,10 +296,11 @@ export class ProjectRequestService {
 
     // Throws a descriptive BadRequestException on any problem (unpaid, wrong
     // amount, wrong email, or the intent already consumed by another request).
-    await this.paymentService.verifyConsultationPaymentAnonymous(
-      dto.paymentIntentId,
-      dto.email,
-    );
+    const consultationPaymentStatus =
+      await this.paymentService.verifyConsultationPaymentAnonymous(
+        dto.paymentIntentId,
+        dto.email,
+      );
 
     const projectData = dto.projectLocationSameAsClient
       ? {
@@ -350,6 +355,7 @@ export class ProjectRequestService {
         ...buildMeetingAddress(dto),
         additionalNotes: dto.additionalNotes?.trim(),
         consultationPaymentId: dto.paymentIntentId,
+        consultationPaymentStatus,
         // Account-less: no user yet, and it needs the studio's Accept/Decline.
         userId: null,
         inquiryStatus: 'AWAITING_DECISION',

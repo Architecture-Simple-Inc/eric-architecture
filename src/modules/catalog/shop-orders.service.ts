@@ -19,6 +19,7 @@ import { ShopCheckoutService } from './shop-checkout.service';
 import { ShopEmailsService } from './shop-emails.service';
 import { formatOrderNumber, toCents, tokenMatches } from './shop.util';
 import { PROMOTION_HOLD_MINUTES } from '../promotions/shop-promotions.service';
+import { intentState, isClearing } from '../payment/payment-intent-state';
 
 /** Physical items may be returned this many days after they ship. */
 const RETURN_WINDOW_DAYS = 30;
@@ -98,14 +99,20 @@ export class ShopOrdersService {
    */
   async confirm(orderId: string, token: string) {
     const order = await this.findWithToken(orderId, token);
-    if (
-      (order.status === ShopOrderStatus.PENDING_PAYMENT ||
-        order.status === ShopOrderStatus.CANCELED) &&
-      order.stripePaymentIntentId
-    ) {
+    const awaiting: ShopOrderStatus[] = [
+      ShopOrderStatus.PENDING_PAYMENT,
+      ShopOrderStatus.PAYMENT_PROCESSING,
+      ShopOrderStatus.CANCELED,
+    ];
+    if (awaiting.includes(order.status) && order.stripePaymentIntentId) {
       const intent = await this.stripe.retrievePaymentIntent(order.stripePaymentIntentId);
-      if (intent?.status === 'succeeded') {
+      const state = intentState(intent);
+      if (state === 'succeeded') {
         await this.checkout.markPaid(order.id, intent);
+      } else if (isClearing(state)) {
+        await this.checkout.markProcessing(order.id, intent);
+      } else if (state === 'failed') {
+        await this.checkout.markPaymentFailed(order.id, intent);
       }
     }
     return this.view(orderId, token);

@@ -17,7 +17,8 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { StripeService } from '../payment/stripe.service';
 import { PaymentService } from '../payment/payment.service';
 import { AddressDto, CartLineDto, CheckoutDto, QuoteDto } from './dto/checkout.dto';
-import { DEFAULT_PLAN_LICENSE_TEXT, licenseRequired } from './catalog.constants';
+import { licenseRequired } from './catalog.constants';
+import { defaultPlanLicenseText } from './plan-license';
 import {
   allocate,
   formatOrderNumber,
@@ -31,11 +32,14 @@ import {
 } from './shop.util';
 import { ShopEmailsService } from './shop-emails.service';
 import { ShopPromotionsService } from '../promotions/shop-promotions.service';
+import {
+  depositVerificationUrl,
+  isClearing,
+  type IntentLike,
+  type IntentState,
+} from '../payment/payment-intent-state';
 
 export const SHOP_INTENT_KIND = 'shop_order';
-const SHIPPING_SETTING_KEY = 'shop_flat_shipping_usd';
-/** Shipping is free unless a rate is set in SiteSettings (shop_flat_shipping_usd). */
-const DEFAULT_SHIPPING_USD = 0;
 const STRIPE_MIN_CENTS = 50;
 
 export interface PricedLine {
@@ -112,8 +116,8 @@ export class ShopCheckoutService implements OnModuleInit {
 
   onModuleInit() {
     // Stripe's webhook lands in PaymentService; shop payments come back here.
-    this.payments.registerPaymentIntentHandler(SHOP_INTENT_KIND, (intent) =>
-      this.handleSucceededIntent(intent),
+    this.payments.registerPaymentIntentHandler(SHOP_INTENT_KIND, (intent, state) =>
+      this.handleIntent(intent, state),
     );
   }
 
@@ -122,14 +126,6 @@ export class ShopCheckoutService implements OnModuleInit {
   }
 
   // ───────────────────────────────────────────── Pricing
-
-  async shippingCents(): Promise<number> {
-    const setting = await this.prisma.siteSettings.findUnique({
-      where: { key: SHIPPING_SETTING_KEY },
-    });
-    const parsed = setting ? parseFloat(setting.value) : NaN;
-    return toCents(Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_SHIPPING_USD);
-  }
 
   /**
    * Price a bag from the products as they are now. Nothing the browser says
@@ -162,6 +158,8 @@ export class ShopCheckoutService implements OnModuleInit {
       merged.set(key, prev ? { ...prev, quantity: prev.quantity + item.quantity } : { ...item });
     }
 
+    // Read once, and only if a plan is in the bag.
+    let planLicense: string | undefined;
     for (const item of merged.values()) {
       const variantId = item.variantId ?? null;
       const product = byId.get(item.productId);
@@ -232,15 +230,17 @@ export class ShopCheckoutService implements OnModuleInit {
         color: variant?.color ?? null,
         imageUrl: product.images[0]?.url ?? null,
         unitCents,
-        unitCostCents: toCents(product.unitCost),
+        // Downloads cost the studio nothing to deliver, whatever an older
+        // product still has on file.
+        unitCostCents: isPhysical ? toCents(product.unitCost) : 0,
         quantity: item.quantity,
         subtotalCents: unitCents * item.quantity,
         discountCents: 0,
         taxCode:
           product.taxCode || (isPhysical ? TAX_CODES.physical : TAX_CODES.digital),
-        requiresLicense: licenseRequired(product.itemType, product.requiresLicense),
-        licenseText: licenseRequired(product.itemType, product.requiresLicense)
-          ? product.licenseText || DEFAULT_PLAN_LICENSE_TEXT
+        requiresLicense: licenseRequired(product.itemType),
+        licenseText: licenseRequired(product.itemType)
+          ? product.licenseText || (planLicense ??= await defaultPlanLicenseText(this.prisma))
           : null,
         regularUnitCents,
         promotion: applied
@@ -295,7 +295,9 @@ export class ShopCheckoutService implements OnModuleInit {
       subtotalCents,
       discountCents,
       promotionDiscountCents: lines.reduce((s, l) => s + l.promotionDiscountCents, 0),
-      shippingCents: hasPhysical ? await this.shippingCents() : 0,
+      // The studio ships free. (A flat rate used to be read from the
+      // shop_flat_shipping_usd site setting; it no longer applies.)
+      shippingCents: 0,
       hasPhysical,
       discount,
       discountMessage: message,
@@ -601,12 +603,66 @@ export class ShopCheckoutService implements OnModuleInit {
     });
   }
 
-  // ───────────────────────────────────────────── Payment succeeded
+  // ───────────────────────────────────────────── Payment
 
-  private async handleSucceededIntent(intent: any) {
-    const orderId = intent?.metadata?.orderId;
+  private async handleIntent(intent: IntentLike, state: IntentState) {
+    const orderId = intent.metadata?.orderId;
     if (!orderId) return;
-    await this.markPaid(orderId, intent);
+    if (state === 'succeeded') return this.markPaid(orderId, intent);
+    if (isClearing(state)) return this.markProcessing(orderId, intent);
+    if (state === 'failed') return this.markPaymentFailed(orderId, intent);
+  }
+
+  /**
+   * A bank payment is on its way. The order is placed — the buyer sees it in
+   * their orders, and the abandoned-checkout cleanup leaves it alone — but
+   * nothing ships, downloads, leaves stock or counts as a sale until the
+   * money clears and markPaid runs.
+   */
+  async markProcessing(orderId: string, intent: IntentLike) {
+    const order = await this.prisma.shopOrder.findUnique({ where: { id: orderId } });
+    if (!order) return;
+    if (order.stripePaymentIntentId && order.stripePaymentIntentId !== intent.id) {
+      this.logger.warn(`Order ${orderId} has a bank payment on unexpected PaymentIntent ${intent.id}`);
+      return;
+    }
+    // CANCELED too: the cleanup may have closed the order while the buyer was
+    // still at the bank.
+    const { count } = await this.prisma.shopOrder.updateMany({
+      where: {
+        id: orderId,
+        status: { in: [ShopOrderStatus.PENDING_PAYMENT, ShopOrderStatus.CANCELED] },
+      },
+      data: { status: ShopOrderStatus.PAYMENT_PROCESSING, canceledAt: null },
+    });
+    if (!count) return;
+
+    const orderNumber = formatOrderNumber(order.number, order.createdAt);
+    this.logger.log(`Shop order ${orderNumber}: bank payment processing`);
+    try {
+      await this.emails.sendBankPaymentProcessing(orderId, depositVerificationUrl(intent));
+    } catch (err) {
+      this.logger.error(`Processing email for ${orderNumber} failed: ${(err as Error).message}`);
+    }
+  }
+
+  /** The buyer's bank returned the payment: the order is cancelled. */
+  async markPaymentFailed(orderId: string, intent: IntentLike) {
+    const { count } = await this.prisma.shopOrder.updateMany({
+      where: {
+        id: orderId,
+        status: ShopOrderStatus.PAYMENT_PROCESSING,
+        stripePaymentIntentId: intent.id,
+      },
+      data: { status: ShopOrderStatus.CANCELED, canceledAt: new Date() },
+    });
+    if (!count) return;
+    this.logger.warn(`Shop order ${orderId}: bank payment ${intent.id} failed; order cancelled`);
+    try {
+      await this.emails.sendBankPaymentFailed(orderId);
+    } catch (err) {
+      this.logger.error(`Payment-failed email for ${orderId} failed: ${(err as Error).message}`);
+    }
   }
 
   /**
@@ -641,11 +697,18 @@ export class ShopCheckoutService implements OnModuleInit {
     let closedPromotions: string[] = [];
     const transitioned = await this.prisma.$transaction(async (tx) => {
       // A payment can succeed after the cleanup job cancelled the order (the
-      // buyer paid in an old tab), so CANCELED is accepted here too.
+      // buyer paid in an old tab), so CANCELED is accepted here too — as is a
+      // bank payment that has been processing.
       const { count } = await tx.shopOrder.updateMany({
         where: {
           id: orderId,
-          status: { in: [ShopOrderStatus.PENDING_PAYMENT, ShopOrderStatus.CANCELED] },
+          status: {
+            in: [
+              ShopOrderStatus.PENDING_PAYMENT,
+              ShopOrderStatus.PAYMENT_PROCESSING,
+              ShopOrderStatus.CANCELED,
+            ],
+          },
         },
         data: {
           status: ShopOrderStatus.PAID,

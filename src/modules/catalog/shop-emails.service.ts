@@ -199,6 +199,52 @@ export class ShopEmailsService {
     });
   }
 
+  /**
+   * A bank payment was made and is clearing. Sent once, when the order moves
+   * to Payment processing; the receipt follows when the money arrives.
+   */
+  async sendBankPaymentProcessing(orderId: string, verificationUrl: string | null) {
+    const order = await this.prisma.shopOrder.findUnique({ where: { id: orderId } });
+    if (!order) return;
+    const number = formatOrderNumber(order.number, order.createdAt);
+    const verify = verificationUrl
+      ? `<p>Because you entered your bank details by hand, your bank will receive two small deposits from Stripe within 1–2 business days. Confirm their amounts to start the payment:</p>
+         ${this.button(verificationUrl, 'Confirm the deposits')}`
+      : '';
+
+    await this.mailer.sendMail({
+      mailbox: 'contact',
+      to: order.email,
+      subject: `Order ${number} received – bank payment processing`,
+      html: this.shell(
+        'Thank you — your order is in',
+        `<p>Hi ${esc(order.customerName)},</p>
+         <p>We've received order <strong>${esc(number)}</strong> (${money(order.grandTotal)}). Bank payments usually take about 4 business days to clear; we'll send your receipt then, and ship or release your downloads as soon as it does.</p>
+         ${verify}
+         ${this.button(this.orderUrl(order.id, order.accessToken), 'View your order')}`,
+      ),
+    });
+  }
+
+  /** A bank payment that was clearing came back; the order is cancelled. */
+  async sendBankPaymentFailed(orderId: string) {
+    const order = await this.prisma.shopOrder.findUnique({ where: { id: orderId } });
+    if (!order) return;
+    const number = formatOrderNumber(order.number, order.createdAt);
+
+    await this.mailer.sendMail({
+      mailbox: 'contact',
+      to: order.email,
+      subject: `Payment for order ${number} did not go through`,
+      html: this.shell(
+        'Your bank payment did not go through',
+        `<p>Hi ${esc(order.customerName)},</p>
+         <p>Your bank returned the payment for order <strong>${esc(number)}</strong> (${money(order.grandTotal)}), so the order has been cancelled and nothing was charged. You're welcome to place it again with a card or another bank account.</p>
+         <p>If you have questions, just reply to this email.</p>`,
+      ),
+    });
+  }
+
   /** Shipping confirmation with the tracking number. */
   async sendShipped(orderId: string) {
     const order = await this.prisma.shopOrder.findUnique({

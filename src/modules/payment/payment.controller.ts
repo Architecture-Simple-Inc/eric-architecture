@@ -30,13 +30,17 @@ export class PaymentController {
     private readonly stripeService: StripeService,
   ) {}
 
-  @Post('checkout')
+  /**
+   * Starts paying a phase or a whole contract in the site's payment window
+   * (card or bank). Replaced the hosted checkout page, which took cards only.
+   */
+  @Post('intent')
   @UseGuards(JwtAuthGuard)
-  async createCheckout(
+  async createPaymentIntent(
     @Body() dto: CreateCheckoutDto,
     @CurrentUser() user: client.User,
   ) {
-    const result = await this.paymentService.createCheckout(dto, user);
+    const result = await this.paymentService.createPaymentIntent(dto, user);
     return { success: true, data: result };
   }
 
@@ -128,7 +132,7 @@ export class PaymentController {
     @Param('projectRequestId') projectRequestId: string,
     @CurrentUser() user: client.User,
   ) {
-    const data = await this.paymentService.getPaymentStatus(projectRequestId, user.id);
+    const data = await this.paymentService.getPaymentStatus(projectRequestId, user);
     return { success: true, data };
   }
 

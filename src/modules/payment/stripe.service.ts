@@ -2,6 +2,27 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Stripe from 'stripe';
 
+/**
+ * How clients pay on the site: card, or straight from a US bank account (ACH).
+ *
+ * Named outright rather than left to the Stripe Dashboard, so wallets and
+ * pay-later methods switched on there (Cash App Pay, Klarna, Amazon Pay) never
+ * appear in the payment form. A bank payment is verified instantly when the
+ * client signs in to their bank, or with two small test deposits when they
+ * type the account and routing numbers in by hand.
+ */
+/** A PaymentIntent as Stripe returns it. */
+type RetrievedPaymentIntent = Awaited<
+  ReturnType<Stripe.Stripe['paymentIntents']['retrieve']>
+>;
+
+const CARD_AND_BANK = {
+  payment_method_types: ['card', 'us_bank_account'],
+  payment_method_options: {
+    us_bank_account: { verification_method: 'automatic' as const },
+  },
+};
+
 @Injectable()
 export class StripeService {
   private readonly logger = new Logger(StripeService.name);
@@ -18,47 +39,6 @@ export class StripeService {
   }
 
   /**
-   * Create a Stripe Checkout Session for a one-time payment
-   */
-  async createCheckoutSession(params: {
-    amount: number; // in dollars
-    projectName: string;
-    stageName?: string;
-    paymentType: string;
-    successUrl: string;
-    cancelUrl: string;
-    metadata: Record<string, string>;
-  }): Promise<{ sessionId: string; url: string }> {
-    const description = params.stageName
-      ? `Payment for ${params.stageName} — ${params.projectName}`
-      : `Lump Sum Payment — ${params.projectName}`;
-
-    const session = await this.stripe.checkout.sessions.create({
-      payment_method_types: ['card'],
-      mode: 'payment',
-      line_items: [
-        {
-          price_data: {
-            currency: 'usd',
-            product_data: {
-              name: description,
-              description: `Project: ${params.projectName}`,
-            },
-            unit_amount: Math.round(params.amount * 100), // Stripe expects cents
-          },
-          quantity: 1,
-        },
-      ],
-      success_url: params.successUrl,
-      cancel_url: params.cancelUrl,
-      metadata: params.metadata,
-    });
-
-    this.logger.log(`Stripe checkout session created: ${session.id}`);
-    return { sessionId: session.id, url: session.url! };
-  }
-
-  /**
    * Construct and verify a Stripe webhook event
    */
   constructWebhookEvent(payload: Buffer, signature: string): any {
@@ -70,7 +50,9 @@ export class StripeService {
   }
 
   /**
-   * Retrieve a checkout session with payment details
+   * Retrieve a checkout session with payment details. Phases and invoices
+   * were paid on Stripe's hosted checkout page before the payment window; a
+   * session started then is still read back through here.
    */
   async retrieveSession(sessionId: string): Promise<any> {
     return this.stripe.checkout.sessions.retrieve(sessionId, {
@@ -91,9 +73,7 @@ export class StripeService {
       currency: 'usd',
       metadata: params.metadata,
       description: params.description,
-      automatic_payment_methods: {
-        enabled: true,
-      },
+      ...CARD_AND_BANK,
     });
 
     this.logger.log(`Stripe PaymentIntent created: ${intent.id}`);
@@ -103,7 +83,7 @@ export class StripeService {
   /**
    * Retrieve a PaymentIntent by ID
    */
-  async retrievePaymentIntent(id: string): Promise<any> {
+  async retrievePaymentIntent(id: string): Promise<RetrievedPaymentIntent> {
     return this.stripe.paymentIntents.retrieve(id);
   }
 
@@ -120,7 +100,7 @@ export class StripeService {
       currency: 'usd',
       description: params.description,
       metadata: params.metadata,
-      automatic_payment_methods: { enabled: true },
+      ...CARD_AND_BANK,
     });
     this.logger.log(`Stripe shop PaymentIntent created: ${intent.id}`);
     return { clientSecret: intent.client_secret!, id: intent.id };
@@ -272,7 +252,8 @@ export class StripeService {
   }
 
   /**
-   * Refund a succeeded PaymentIntent back to the original card.
+   * Refund a succeeded PaymentIntent back to the card or bank account it came
+   * from.
    * Used for the consultation fee when the studio declines an inquiry.
    */
   async refundPaymentIntent(

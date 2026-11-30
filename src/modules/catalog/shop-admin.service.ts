@@ -27,6 +27,10 @@ import {
 
 /** Orders that took money. Unpaid and abandoned checkouts are not orders. */
 const PLACED = { paidAt: { not: null } } satisfies Prisma.ShopOrderWhereInput;
+/** Paid by bank and still clearing: placed, but not paid yet. */
+const CLEARING = {
+  status: ShopOrderStatus.PAYMENT_PROCESSING,
+} satisfies Prisma.ShopOrderWhereInput;
 
 const ADMIN_ORDER_INCLUDE = {
   items: true,
@@ -101,8 +105,12 @@ export class ShopAdminService {
 
     const orders = await this.prisma.shopOrder.findMany({
       where: {
-        ...PLACED,
-        paidAt: { gte: from, lte: to },
+        // Paid in the period, or placed in it with a bank payment still
+        // clearing — the studio should see those coming.
+        OR: [
+          { ...PLACED, paidAt: { gte: from, lte: to } },
+          { ...CLEARING, createdAt: { gte: from, lte: to } },
+        ],
         ...(q.status ? { status: q.status } : {}),
         ...(search
           ? {
@@ -115,7 +123,7 @@ export class ShopAdminService {
             }
           : {}),
       },
-      orderBy: { paidAt: 'desc' },
+      orderBy: [{ paidAt: { sort: 'desc', nulls: 'first' } }, { createdAt: 'desc' }],
       include: ADMIN_ORDER_INCLUDE,
     });
     return orders.map((o) => this.present(o));
@@ -130,7 +138,12 @@ export class ShopAdminService {
       where: { id },
       include: ADMIN_ORDER_INCLUDE,
     });
-    if (!order || !order.paidAt) throw new NotFoundException('Order not found');
+    if (
+      !order ||
+      (!order.paidAt && order.status !== ShopOrderStatus.PAYMENT_PROCESSING)
+    ) {
+      throw new NotFoundException('Order not found');
+    }
     return order;
   }
 
@@ -409,9 +422,14 @@ export class ShopAdminService {
     const rows = await this.prisma.shopExpense.findMany({
       where: { date: { gte: from, lte: to } },
       orderBy: { date: 'desc' },
-      include: { createdBy: { select: { name: true, email: true } } },
+      include: {
+        createdBy: { select: { name: true, email: true } },
+        // Linked to a product, an expense bought its stock: Shop Cost counts
+        // it as the items sell, not as an expense.
+        products: { select: { id: true, title: true } },
+      },
     });
-    return rows.map((r) => ({ ...r, amount: Number(r.amount) }));
+    return rows.map((r) => ({ ...r, amount: Number(r.amount), isStock: r.products.length > 0 }));
   }
 
   async createExpense(dto: CreateShopExpenseDto, userId: string) {
@@ -448,7 +466,13 @@ export class ShopAdminService {
       orderNumber: formatOrderNumber(o.number, o.createdAt),
       status: o.status,
       paymentStatus:
-        refunded <= 0 ? 'Paid' : refunded >= total ? 'Refunded' : 'Partially refunded',
+        o.status === ShopOrderStatus.PAYMENT_PROCESSING
+          ? 'Bank payment processing'
+          : refunded <= 0
+            ? 'Paid'
+            : refunded >= total
+              ? 'Refunded'
+              : 'Partially refunded',
       fulfillmentStatus: hasPhysical
         ? o.shippedAt
           ? 'Shipped'

@@ -69,6 +69,9 @@ enum InvoiceType {
 /// CANCELLED — withdrawn. Counts for nothing in the accounts.
 enum InvoiceStatus {
   SENT
+  /// A bank (ACH) payment is on its way. It takes a few business days to
+  /// clear; until it does the invoice is neither payable again nor paid.
+  PROCESSING
   PAID
   CANCELLED
 }
@@ -226,6 +229,9 @@ enum PaymentType {
 
 enum PaymentStatus {
   PENDING
+  /// A bank (ACH) payment is clearing. Not money received yet — revenue
+  /// counts COMPLETED only — but the phase cannot be paid a second time.
+  PROCESSING
   COMPLETED
   FAILED
   REFUNDED
@@ -456,7 +462,6 @@ model MediaContent {
   // world project specific fields
   continent ContinentType?
   climate   ClimateType?
-  
 
   // Portfolio specific
   category      ProjectCategory?
@@ -720,6 +725,10 @@ model ProjectRequest {
   meetingZipCode              String?
   additionalNotes             String?
   consultationPaymentId       String? // Stripe PaymentIntent ID for the $250 fee
+  /// PAID, or PROCESSING while a bank payment of the fee clears (the inquiry
+  /// goes ahead meanwhile), or FAILED if the bank returned it. Only PAID fees
+  /// count as revenue.
+  consultationPaymentStatus   String           @default("PAID")
   driveLink                   String?  // Google Drive link for internal project files
   // meetingLinks                MeetingLink[]
   stages                      ProjectStage[]
@@ -1556,11 +1565,30 @@ model OverheadExpense {
   id        String   @id @default(uuid())
   name      String
   amount    Decimal  @db.Decimal(10, 2)
-  frequency String   // "monthly", "semi-annually", "yearly"
+  frequency String // "monthly", "yearly", "one-time" ("semi-annually" legacy)
   category  String
+
+  /// EXPENSE (an operating cost) unless it records money moving between the
+  /// owner and the company: OWNER_CONTRIBUTION, LOAN or TRANSFER. Only
+  /// EXPENSE rows count toward overhead; the others are kept for the books.
+  entryType       String    @default("EXPENSE")
+  /// When the cost was incurred (first charge, for a recurring one).
+  expenseDate     DateTime?
+  vendor          String?
+  paymentMethod   String?
+  /// PAID or UNPAID.
+  paymentStatus   String    @default("PAID")
+  /// Paid out of the owner's own pocket on the company's behalf.
+  paidPersonally  Boolean   @default(false)
+  receiptUrl      String?
+  receiptPublicId String?
+  receiptFileName String?
+  notes           String?   @db.Text
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@index([entryType])
   @@map("overhead_expenses")
 }
 
@@ -1680,6 +1708,7 @@ model TimecardBillableEntry {
   @@index([proposalId])
   @@map("timecard_billable_entries")
 }
+
 model Team {
   id           String           @id @default(uuid())
   name         String
@@ -1896,6 +1925,13 @@ model Product {
   /// purchase, so Shop Cost reflects the cost at the time of sale, not today's.
   unitCost Decimal @default(0) @db.Decimal(10, 2)
 
+  /// The Shop expense that bought this item's stock (e.g. 75 T-shirts for
+  /// $400). The unit cost is worked out from it: amount ÷ units in stock. A
+  /// linked expense is stock, so Shop Cost counts it as the items sell —
+  /// through each order line's unit cost — and never as an expense as well.
+  shopExpenseId String?
+  shopExpense   ShopExpense? @relation(fields: [shopExpenseId], references: [id], onDelete: SetNull)
+
   /// Plans are sold under a single-construction-use license the buyer must
   /// accept before paying. The text is copied onto the order line when they do.
   requiresLicense Boolean @default(false)
@@ -1928,6 +1964,7 @@ model Product {
   @@index([itemType])
   @@index([isFeatured])
   @@index([deletedAt])
+  @@index([shopExpenseId])
   @@map("products")
 }
 
@@ -1994,6 +2031,9 @@ model ProductFile {
 
 enum ShopOrderStatus {
   PENDING_PAYMENT
+  /// Paid by bank (ACH) and still clearing. Nothing ships or downloads until
+  /// it does; a returned payment cancels the order.
+  PAYMENT_PROCESSING
   PAID
   SHIPPED
   DOWNLOADED
@@ -2190,6 +2230,10 @@ model ShopExpense {
 
   orderId String?
   order   ShopOrder? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  /// Products whose stock this expense bought. Linked, it is stock rather
+  /// than an expense: see Product.shopExpenseId.
+  products Product[]
 
   createdById String
   createdBy   User   @relation("CreatedShopExpenses", fields: [createdById], references: [id])

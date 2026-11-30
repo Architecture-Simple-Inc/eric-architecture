@@ -3810,11 +3810,14 @@ export class ProjectRequestService {
       };
     }
 
-    await this.paymentService.verifyConsultationPayment(paymentIntentId, user.id);
+    // PROCESSING for a bank payment still clearing: the inquiry goes ahead,
+    // and the webhook marks the fee PAID (or FAILED) when the bank settles.
+    const consultationPaymentStatus =
+      await this.paymentService.verifyConsultationPayment(paymentIntentId, user.id);
 
     const updated = await this.prisma.projectRequest.update({
       where: { id: projectRequestId },
-      data: { consultationPaymentId: paymentIntentId },
+      data: { consultationPaymentId: paymentIntentId, consultationPaymentStatus },
     });
 
     this.logger.log(

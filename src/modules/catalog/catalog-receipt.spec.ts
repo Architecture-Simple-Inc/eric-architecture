@@ -5,14 +5,13 @@ import { buildReceiptPdf, ReceiptOrder } from './shop-receipt-pdf';
 
 describe('licenseRequired', () => {
   it('plans always carry the plan license', () => {
-    expect(licenseRequired(ShopItemType.PLANS, false)).toBe(true);
+    expect(licenseRequired(ShopItemType.PLANS)).toBe(true);
   });
-  it('merchandise never does, even if the flag was ticked', () => {
-    expect(licenseRequired(ShopItemType.MERCHANDISE, true)).toBe(false);
+  it('merchandise never does', () => {
+    expect(licenseRequired(ShopItemType.MERCHANDISE)).toBe(false);
   });
-  it('other digital items follow the flag', () => {
-    expect(licenseRequired(ShopItemType.DIGITAL, true)).toBe(true);
-    expect(licenseRequired(ShopItemType.DIGITAL, false)).toBe(false);
+  it('other digital items never do — the license is for plans only', () => {
+    expect(licenseRequired(ShopItemType.DIGITAL)).toBe(false);
   });
 });
 

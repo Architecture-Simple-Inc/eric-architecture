@@ -13,6 +13,7 @@ import { CreateTimecardDto, UpdateTimecardDto, RejectTimecardDto } from './dto/t
 import { UpdateEmployeeProfileDto } from './dto/employee-profile.dto';
 import { InvoiceService } from '../project-manager/invoice/invoice.service';
 import { SiteSettingsService } from '../site-settings/site-settings.service';
+import { CloudinaryStrategy } from 'src/upload/strategies/cloudinary.strategy';
 import {
   Prisma,
   TimecardStatus,
@@ -39,7 +40,7 @@ const EDITABLE_TIMECARD_STATUSES: TimecardStatus[] = [
  * What a single overhead expense costs per month. One-time and yearly costs
  * are amortised across 12 months so every frequency is comparable.
  */
-const monthlyEquivalentOf = (expense: { amount: any; frequency: string }) => {
+export const monthlyEquivalentOf = (expense: { amount: any; frequency: string }) => {
   const amount = Number(expense.amount) || 0;
   switch (expense.frequency) {
     case 'monthly':
@@ -52,6 +53,119 @@ const monthlyEquivalentOf = (expense: { amount: any; frequency: string }) => {
     default:
       return 0;
   }
+};
+
+// ──────────────────────────────────────────────────────────────
+// Expenses by month
+//
+// Every operating expense is charged in the months it actually falls due,
+// counted from its own date:
+//   monthly        every month from that month on
+//   semi-annually  that month and every sixth month after it
+//   yearly         that month, once a year
+//   one-time       that month only
+// Nothing is charged before an expense's date, and nothing for a month that
+// has not happened yet. The Financial Summary, the chart and the Financial
+// Log all count expenses through these helpers, so they always agree.
+// ──────────────────────────────────────────────────────────────
+
+/** A calendar month; `month` is 0-11. */
+export interface ExpenseMonth {
+  year: number;
+  month: number;
+}
+
+type DatedExpense = {
+  amount: unknown;
+  frequency: string;
+  expenseDate?: Date | null;
+  createdAt: Date;
+};
+
+const EXPENSE_FREQUENCIES = new Set(['monthly', 'semi-annually', 'yearly', 'one-time']);
+
+const monthIndex = (year: number, month: number) => year * 12 + month;
+
+/**
+ * The day an expense starts counting: its own date, or, for an entry made
+ * before expenses carried a date, the day it was entered.
+ */
+export const expenseStartOf = (expense: { expenseDate?: Date | null; createdAt: Date }) =>
+  expense.expenseDate ?? expense.createdAt;
+
+const chargeFallsIn = (expense: DatedExpense, m: ExpenseMonth) => {
+  const start = expenseStartOf(expense);
+  const since =
+    monthIndex(m.year, m.month) - monthIndex(start.getFullYear(), start.getMonth());
+  if (since < 0) return false;
+  switch (expense.frequency) {
+    case 'monthly':
+      return true;
+    case 'semi-annually':
+      return since % 6 === 0;
+    case 'yearly':
+      return since % 12 === 0;
+    case 'one-time':
+      return since === 0;
+    default:
+      return false;
+  }
+};
+
+/** How many times an expense is charged over the given months. */
+export const expenseChargesIn = (expense: DatedExpense, months: ExpenseMonth[]) =>
+  months.reduce((n, m) => n + (chargeFallsIn(expense, m) ? 1 : 0), 0);
+
+/** What an expense costs over the given months: its amount, once per charge. */
+export const expenseCostIn = (expense: DatedExpense, months: ExpenseMonth[]) =>
+  (Number(expense.amount) || 0) * expenseChargesIn(expense, months);
+
+/**
+ * Whether an expense belongs to a period at all: it is charged in it, or it
+ * is a recurring cost already running whose next charge falls later. A yearly
+ * subscription is still one of the firm's expenses in the months between
+ * renewals; a one-time cost belongs only to its own month.
+ */
+export const expenseRunsIn = (expense: DatedExpense, months: ExpenseMonth[]) => {
+  if (!months.length || !EXPENSE_FREQUENCIES.has(expense.frequency)) return false;
+  if (expenseChargesIn(expense, months) > 0) return true;
+  if (expense.frequency === 'one-time') return false;
+  const start = expenseStartOf(expense);
+  const last = months[months.length - 1];
+  return (
+    monthIndex(start.getFullYear(), start.getMonth()) <= monthIndex(last.year, last.month)
+  );
+};
+
+/**
+ * The months of a year that expenses are charged for. A past year is all
+ * twelve; the year in progress stops at the current month, the same window
+ * labor and revenue are counted over; a future year has none yet.
+ */
+export const expenseMonthsOfYear = (year: number, now = new Date()): ExpenseMonth[] => {
+  const lastMonth =
+    year < now.getFullYear() ? 11 : year === now.getFullYear() ? now.getMonth() : -1;
+  return Array.from({ length: lastMonth + 1 }, (_, month) => ({ year, month }));
+};
+
+/** Every month from the earliest expense's through the current one. */
+export const expenseMonthsSince = (
+  expenses: DatedExpense[],
+  now = new Date(),
+): ExpenseMonth[] => {
+  if (!expenses.length) return [];
+  const first = Math.min(
+    ...expenses.map((e) => {
+      const d = expenseStartOf(e);
+      return monthIndex(d.getFullYear(), d.getMonth());
+    }),
+  );
+  const last = monthIndex(now.getFullYear(), now.getMonth());
+  const months: ExpenseMonth[] = [];
+  for (let i = first; i <= last; i++) {
+    months.push({ year: Math.floor(i / 12), month: i % 12 });
+  }
+  return months;
 };
 
 /** SiteSettings key holding the date the firm's first pay period starts. */
@@ -75,13 +189,13 @@ const liveTaxPercentageOf = (profile: any): number =>
     : Number(profile?.taxPercentage || 0);
 
 /** Hourly rate to value a timecard's hours at. */
-const hourlyRateOf = (timecard: any): number =>
+export const hourlyRateOf = (timecard: any): number =>
   timecard?.lockedHourlyRate != null
     ? Number(timecard.lockedHourlyRate)
     : Number(timecard?.user?.employeeProfile?.hourlyRate || 0);
 
 /** Tax percentage to withhold from a timecard's gross. */
-const taxPercentageOf = (timecard: any): number =>
+export const taxPercentageOf = (timecard: any): number =>
   timecard?.lockedTaxPercentage != null
     ? Number(timecard.lockedTaxPercentage)
     : liveTaxPercentageOf(timecard?.user?.employeeProfile);
@@ -176,6 +290,7 @@ export class FinancialService {
     // how the dashboard ends up disagreeing with the pages it summarises.
     private invoices: InvoiceService,
     private siteSettings: SiteSettingsService,
+    private cloudinary: CloudinaryStrategy,
   ) { }
 
   // ═══════════════════════════════════════════════════
@@ -259,6 +374,38 @@ export class FinancialService {
     });
   }
 
+  /** The bookkeeping fields shared by create and update, normalised. */
+  private expenseBookkeeping(dto: UpdateOverheadExpenseDto) {
+    const text = (v: string | null | undefined) =>
+      v === undefined ? undefined : v?.trim() || null;
+    return {
+      ...(dto.entryType !== undefined && { entryType: dto.entryType }),
+      ...(dto.expenseDate !== undefined && {
+        // Noon, so the stored date stays on the chosen day in any time zone.
+        expenseDate: dto.expenseDate
+          ? new Date(`${dto.expenseDate.slice(0, 10)}T12:00:00`)
+          : null,
+      }),
+      ...(dto.vendor !== undefined && { vendor: text(dto.vendor) }),
+      ...(dto.paymentMethod !== undefined && {
+        paymentMethod: text(dto.paymentMethod),
+      }),
+      ...(dto.paymentStatus !== undefined && {
+        paymentStatus: dto.paymentStatus,
+      }),
+      ...(dto.paidPersonally !== undefined && {
+        paidPersonally: dto.paidPersonally,
+      }),
+      ...(dto.receiptUrl !== undefined && {
+        receiptUrl: text(dto.receiptUrl),
+        // A typed link replaces an uploaded file.
+        receiptPublicId: null,
+        receiptFileName: null,
+      }),
+      ...(dto.notes !== undefined && { notes: text(dto.notes) }),
+    };
+  }
+
   async createOverheadExpense(dto: CreateOverheadExpenseDto) {
     return this.prisma.overheadExpense.create({
       data: {
@@ -266,23 +413,116 @@ export class FinancialService {
         amount: dto.amount,
         frequency: dto.frequency,
         category: dto.category,
+        ...this.expenseBookkeeping(dto),
       },
     });
+  }
+
+  /**
+   * Where a stored receipt lives in Cloudinary, read off the URL Cloudinary
+   * returned for it: PDFs are raw files, images are images, and both are
+   * private (authenticated).
+   */
+  private receiptAsset(expense: { receiptUrl: string | null }) {
+    const url = expense.receiptUrl ?? '';
+    const ext = url.match(/\.([a-z0-9]{1,8})(?:$|\?)/i)?.[1]?.toLowerCase() ?? null;
+    return {
+      resourceType: url.includes('/raw/') ? 'raw' : 'image',
+      type: url.includes('/authenticated/') ? ('authenticated' as const) : ('upload' as const),
+      ext,
+    };
+  }
+
+  /** Removes a stored receipt from Cloudinary. */
+  private async deleteReceiptFile(expense: {
+    receiptPublicId: string | null;
+    receiptUrl: string | null;
+  }) {
+    if (!expense.receiptPublicId) return;
+    const asset = this.receiptAsset(expense);
+    await this.cloudinary
+      .destroy(expense.receiptPublicId, { resourceType: asset.resourceType, type: asset.type })
+      .catch(() => undefined);
+  }
+
+  /**
+   * A link that opens an expense's receipt: a five-minute signed download for
+   * a stored file, or the link that was typed in.
+   */
+  async getOverheadReceiptLink(id: string) {
+    const expense = await this.prisma.overheadExpense.findUnique({ where: { id } });
+    if (!expense) throw new NotFoundException('Expense not found');
+    if (!expense.receiptPublicId) {
+      if (!expense.receiptUrl) throw new NotFoundException('This expense has no receipt.');
+      return { url: expense.receiptUrl, fileName: expense.receiptFileName };
+    }
+    const asset = this.receiptAsset(expense);
+    const url = this.cloudinary.privateDownloadUrl(expense.receiptPublicId, {
+      resourceType: asset.resourceType,
+      // Raw files carry their extension in the public ID already.
+      format: asset.resourceType === 'raw' ? '' : asset.ext,
+      // Cloudinary adds the extension itself, as for plan downloads.
+      fileName: expense.receiptFileName?.replace(/\.[^.]+$/, '') || undefined,
+      expiresInSeconds: 300,
+    });
+    return { url, fileName: expense.receiptFileName };
+  }
+
+  /** Attach a receipt (image or PDF) to an expense, replacing any earlier one. */
+  async attachOverheadReceipt(id: string, file: Express.Multer.File) {
+    const expense = await this.prisma.overheadExpense.findUnique({ where: { id } });
+    if (!expense) throw new NotFoundException('Expense not found');
+    const uploaded = await this.cloudinary.uploadOriginal(file, 'finance/receipts');
+    const updated = await this.prisma.overheadExpense.update({
+      where: { id },
+      data: {
+        receiptUrl: uploaded.url,
+        receiptPublicId: uploaded.publicId,
+        receiptFileName: file.originalname?.slice(0, 200) || null,
+      },
+    });
+    if (expense.receiptPublicId) {
+      await this.deleteReceiptFile(expense);
+    }
+    return updated;
+  }
+
+  async removeOverheadReceipt(id: string) {
+    const expense = await this.prisma.overheadExpense.findUnique({ where: { id } });
+    if (!expense) throw new NotFoundException('Expense not found');
+    const updated = await this.prisma.overheadExpense.update({
+      where: { id },
+      data: { receiptUrl: null, receiptPublicId: null, receiptFileName: null },
+    });
+    if (expense.receiptPublicId) {
+      await this.deleteReceiptFile(expense);
+    }
+    return updated;
   }
 
   async updateOverheadExpense(id: string, dto: UpdateOverheadExpenseDto) {
     const expense = await this.prisma.overheadExpense.findUnique({ where: { id } });
     if (!expense) throw new NotFoundException('Expense not found');
 
-    return this.prisma.overheadExpense.update({
+    // The edit form sends the receipt link back unchanged; only a different
+    // link replaces the uploaded file.
+    const receiptChanged =
+      dto.receiptUrl !== undefined &&
+      (dto.receiptUrl?.trim() || null) !== expense.receiptUrl;
+    const changes = receiptChanged ? dto : { ...dto, receiptUrl: undefined };
+
+    const updated = await this.prisma.overheadExpense.update({
       where: { id },
       data: {
         ...(dto.name !== undefined && { name: dto.name }),
         ...(dto.amount !== undefined && { amount: dto.amount }),
         ...(dto.frequency !== undefined && { frequency: dto.frequency }),
         ...(dto.category !== undefined && { category: dto.category }),
+        ...this.expenseBookkeeping(changes),
       },
     });
+    if (receiptChanged) await this.deleteReceiptFile(expense);
+    return updated;
   }
 
   async deleteOverheadExpense(id: string) {
@@ -290,6 +530,9 @@ export class FinancialService {
     if (!expense) throw new NotFoundException('Expense not found');
 
     await this.prisma.overheadExpense.delete({ where: { id } });
+    if (expense.receiptPublicId) {
+      await this.deleteReceiptFile(expense);
+    }
     return { message: 'Expense deleted successfully' };
   }
 
@@ -388,24 +631,37 @@ export class FinancialService {
     const firmUtilization =
       firmTotalHours > 0 ? (firmBillableHours / firmTotalHours) * 100 : 0;
 
-    // 2. Calculate Overhead (expenses + project overhead from non-billable hours)
-    // The monthly figure is the *monthly equivalent* of every expense, matching
-    // the Overhead Expenses Management modal. One-time costs are amortised over
-    // 12 months like yearly ones - previously they were excluded here, which is
-    // why this read lower than the modal's "Monthly Equivalent".
+    // 2. Overhead: the firm's operating expenses, each charge counted in the
+    // month it falls due (see "Expenses by month" above). A one-time cost
+    // lands once, in its own month; a yearly one once a year from its date; a
+    // monthly one every month from the month it started. A year in progress
+    // runs to the current month, like labor and revenue.
     //
-    // In year scope an expense counts only once it exists: a cost first
-    // recorded in 2027 must leave the 2026 totals untouched. Recurring costs
-    // booked in an earlier year keep counting, which is what makes them
-    // recurring.
-    const overheadExpenses = await this.prisma.overheadExpense.findMany({
-      ...(isYearScope ? { where: { createdAt: { lte: yearEnd } } } : {}),
+    // This used to count every expense at its annual equivalent in every year
+    // from the one it was entered in, so a one-time purchase came back each
+    // following year, and a monthly cost started in August was charged for
+    // all twelve months.
+    //
+    // Only operating expenses are overhead. Owner contributions, loans and
+    // transfers are recorded alongside them for the books but are not costs.
+    const operatingExpenses = await this.prisma.overheadExpense.findMany({
+      where: { entryType: 'EXPENSE' },
     });
-    const monthlyOverheadExpenses = overheadExpenses.reduce(
-      (sum, exp) => sum + monthlyEquivalentOf(exp),
+    const expenseMonths = isYearScope
+      ? expenseMonthsOfYear(year)
+      : expenseMonthsSince(operatingExpenses);
+    const overheadExpenses = operatingExpenses.filter((exp) =>
+      expenseRunsIn(exp, expenseMonths),
+    );
+    const overheadExpenseTotal = overheadExpenses.reduce(
+      (sum, exp) => sum + expenseCostIn(exp, expenseMonths),
       0,
     );
-    const annualOverheadExpenses = monthlyOverheadExpenses * 12;
+    // What the recurring costs still running come to each month, yearly ones
+    // spread over twelve. One-time costs are not part of it.
+    const monthlyRecurring = overheadExpenses
+      .filter((exp) => exp.frequency !== 'one-time')
+      .reduce((sum, exp) => sum + monthlyEquivalentOf(exp), 0);
 
     // Get Firm Billing Rate for project overhead calculation
     const billingRateRes = await this.getBillingRate();
@@ -564,6 +820,8 @@ export class FinancialService {
         where: {
           deletedAt: null,
           consultationPaymentId: { not: null },
+          // A bank payment still clearing (or returned) is not money in yet.
+          consultationPaymentStatus: 'PAID',
           ...scopedToYear,
         },
       }),
@@ -621,6 +879,9 @@ export class FinancialService {
     // totals — so the two views always reconcile. Per project that is each
     // employee's rate × the non-billable hours they booked against it.
     //
+    // It is reported for reference only. Those hours are already in Labor,
+    // which values every approved hour on a card, billable or not.
+    //
     // Only overhead hours actually booked to a project count. The year a cost
     // lands in is the pay year of the timecard it was submitted on, so a
     // project running across New Year splits its overhead between the two
@@ -643,7 +904,11 @@ export class FinancialService {
       0,
     );
 
-    const totalOverhead = annualOverheadExpenses + laborOverhead;
+    // Overhead is the operating expenses alone. Labor overhead used to be
+    // added here as well, which charged non-billable hours twice — once in
+    // Labor's gross pay and again here. The monthly chart had already stopped
+    // doing so.
+    const totalOverhead = overheadExpenseTotal;
 
     // ─── Project financials (currently-active projects) ─────────────────
     // "Total Burned" for the projects that are ACTIVE right now (and, in year
@@ -705,11 +970,11 @@ export class FinancialService {
       totalProjectBurned += burnedByProject.get(pr.id) || 0;
     }
 
-    // Expense breakdown by category (monthly-equivalent basis).
+    // Expense breakdown by category: what each charged in the period.
     const categoryBreakdown: Record<string, number> = {};
     overheadExpenses.forEach((exp) => {
       categoryBreakdown[exp.category] =
-        (categoryBreakdown[exp.category] || 0) + monthlyEquivalentOf(exp);
+        (categoryBreakdown[exp.category] || 0) + expenseCostIn(exp, expenseMonths);
     });
 
     // 4. Profit
@@ -796,11 +1061,18 @@ export class FinancialService {
         utilization: firmUtilization,
       },
       overhead: {
+        // Operating expenses charged in the period.
         total: totalOverhead,
-        monthlyExpenses: monthlyOverheadExpenses,
-        annualExpenses: annualOverheadExpenses,
-        // "Labor overhead" — the wage cost of non-billable time.
-        projectOverhead: laborOverhead,
+        expenses: overheadExpenseTotal,
+        // The months the expenses were counted over: twelve for a past year,
+        // up to the current month for this one.
+        monthsCounted: expenseMonths.length,
+        monthlyAverage: expenseMonths.length
+          ? overheadExpenseTotal / expenseMonths.length
+          : 0,
+        monthlyRecurring,
+        // The wage cost of non-billable hours booked to projects. Part of
+        // labor.total, so it is shown for reference and never added again.
         laborOverhead,
         categoryBreakdown,
         expenseCount: overheadExpenses.length,
@@ -2653,16 +2925,12 @@ export class FinancialService {
       cursor.setMonth(cursor.getMonth() + 1);
     }
 
-    // The same every month, so it is read once rather than re-queried twelve
-    // times inside the loop below.
-    const overheadExpenses = await this.prisma.overheadExpense.findMany();
-    const monthlyOverhead = overheadExpenses.reduce((sum, exp) => {
-      const amount = Number(exp.amount);
-      if (exp.frequency === 'monthly') return sum + amount;
-      if (exp.frequency === 'semi-annually') return sum + amount / 6;
-      if (exp.frequency === 'yearly') return sum + amount / 12;
-      return sum;
-    }, 0);
+    // Read once rather than re-queried inside the loop below. Operating
+    // expenses only, as in the overview: owner contributions, loans and
+    // transfers are not costs.
+    const overheadExpenses = await this.prisma.overheadExpense.findMany({
+      where: { entryType: 'EXPENSE' },
+    });
 
     const history = await Promise.all(
       months.map(async (month) => {
@@ -2717,10 +2985,15 @@ export class FinancialService {
           laborCost += Number(tc.totalHours || 0) * hourlyRateOf(tc);
         });
 
-        // 3. Overhead: the fixed expenses, and only those. Non-billable time
-        // used to be added here as well — but it is inside the timecard gross
-        // above now, and counting it in both places charged those hours twice.
-        const overheadCost = monthlyOverhead;
+        // 3. Overhead: the expenses charged this month, by the same rule as
+        // the Financial Summary, so a year's months add up to its total.
+        // Non-billable time is not added: it is inside the timecard gross
+        // above, and counting it in both places charged those hours twice.
+        const thisMonth = [{ year: month.year, month: month.monthNum }];
+        const overheadCost = overheadExpenses.reduce(
+          (sum, exp) => sum + expenseCostIn(exp, thisMonth),
+          0,
+        );
 
         // The Shop's month, booked by payment date like the revenue above.
         const shop = await computeShopFinancials(this.prisma, {

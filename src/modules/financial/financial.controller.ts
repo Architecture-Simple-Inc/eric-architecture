@@ -12,8 +12,19 @@ import {
   HttpStatus,
   ParseIntPipe,
   DefaultValuePipe,
+  ParseUUIDPipe,
+  UseInterceptors,
+  UploadedFile,
+  BadRequestException,
+  InternalServerErrorException,
+  Logger,
+  Res,
+  StreamableFile,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 import { FinancialService } from './financial.service';
+import { FinancialLogService } from './financial-log.service';
 import { MercuryService } from './mercury.service';
 import { JwtAuthGuard } from '../../common/guards/auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
@@ -35,9 +46,12 @@ interface AuthUser {
 @Controller('financial')
 @UseGuards(JwtAuthGuard)
 export class FinancialController {
+  private readonly logger = new Logger(FinancialController.name);
+
   constructor(
     private readonly financialService: FinancialService,
     private readonly mercuryService: MercuryService,
+    private readonly financialLog: FinancialLogService,
   ) {}
 
   // ═══════════════════════════════════════════════════
@@ -59,13 +73,19 @@ export class FinancialController {
   // OVERHEAD EXPENSES
   // ═══════════════════════════════════════════════════
 
+  // The firm's expenses are the finance team's: they were reachable by any
+  // signed-in account before, clients included.
   @Get('overhead-expenses')
+  @UseGuards(RolesGuard)
+  @Roles(client.UserRole.SUPER_ADMIN, client.UserRole.ADMIN, client.UserRole.FINANCE)
   async getAllOverheadExpenses() {
     const expenses = await this.financialService.getAllOverheadExpenses();
     return { success: true, data: expenses };
   }
 
   @Post('overhead-expenses')
+  @UseGuards(RolesGuard)
+  @Roles(client.UserRole.SUPER_ADMIN, client.UserRole.ADMIN, client.UserRole.FINANCE)
   @HttpCode(HttpStatus.CREATED)
   async createOverheadExpense(@Body() dto: CreateOverheadExpenseDto) {
     const expense = await this.financialService.createOverheadExpense(dto);
@@ -73,6 +93,8 @@ export class FinancialController {
   }
 
   @Patch('overhead-expenses/:id')
+  @UseGuards(RolesGuard)
+  @Roles(client.UserRole.SUPER_ADMIN, client.UserRole.ADMIN, client.UserRole.FINANCE)
   async updateOverheadExpense(
     @Param('id') id: string,
     @Body() dto: UpdateOverheadExpenseDto,
@@ -82,9 +104,47 @@ export class FinancialController {
   }
 
   @Delete('overhead-expenses/:id')
+  @UseGuards(RolesGuard)
+  @Roles(client.UserRole.SUPER_ADMIN, client.UserRole.ADMIN, client.UserRole.FINANCE)
   async deleteOverheadExpense(@Param('id') id: string) {
     const result = await this.financialService.deleteOverheadExpense(id);
     return { success: true, ...result };
+  }
+
+  /** Attach a receipt (JPEG, PNG, WebP or PDF, up to 10 MB) to an expense. */
+  @Post('overhead-expenses/:id/receipt')
+  @UseGuards(RolesGuard)
+  @Roles(client.UserRole.SUPER_ADMIN, client.UserRole.ADMIN, client.UserRole.FINANCE)
+  @UseInterceptors(
+    FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024 } }),
+  )
+  async attachOverheadReceipt(
+    @Param('id', ParseUUIDPipe) id: string,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    if (!file) throw new BadRequestException('Choose a receipt file.');
+    if (!/^(image\/(jpeg|png|webp)|application\/pdf)$/.test(file.mimetype)) {
+      throw new BadRequestException('Receipts must be a JPEG, PNG, WebP or PDF file.');
+    }
+    const data = await this.financialService.attachOverheadReceipt(id, file);
+    return { success: true, data };
+  }
+
+  /** A short-lived link to open the receipt; stored receipts are private. */
+  @Get('overhead-expenses/:id/receipt')
+  @UseGuards(RolesGuard)
+  @Roles(client.UserRole.SUPER_ADMIN, client.UserRole.ADMIN, client.UserRole.FINANCE)
+  async getOverheadReceiptLink(@Param('id', ParseUUIDPipe) id: string) {
+    const data = await this.financialService.getOverheadReceiptLink(id);
+    return { success: true, data };
+  }
+
+  @Delete('overhead-expenses/:id/receipt')
+  @UseGuards(RolesGuard)
+  @Roles(client.UserRole.SUPER_ADMIN, client.UserRole.ADMIN, client.UserRole.FINANCE)
+  async removeOverheadReceipt(@Param('id', ParseUUIDPipe) id: string) {
+    const data = await this.financialService.removeOverheadReceipt(id);
+    return { success: true, data };
   }
 
   // ═══════════════════════════════════════════════════
@@ -107,6 +167,47 @@ export class FinancialController {
       parseInt(year || '') || new Date().getFullYear(),
     );
     return { success: true, data: overview };
+  }
+
+  /**
+   * The Financial Log: a calendar year's books as an Excel workbook, for the
+   * accountant. Finance roles only — it lists every payment, wage and expense.
+   */
+  @Get('financial-log')
+  @UseGuards(RolesGuard)
+  @Roles(client.UserRole.SUPER_ADMIN, client.UserRole.ADMIN, client.UserRole.FINANCE)
+  async downloadFinancialLog(
+    @Query('year') yearParam: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const year = Number(yearParam);
+    if (!Number.isInteger(year) || year < 2000 || year > new Date().getFullYear()) {
+      throw new BadRequestException('Choose a year up to the current one.');
+    }
+    let log: Awaited<ReturnType<FinancialLogService['build']>>;
+    try {
+      log = await this.financialLog.build(year);
+    } catch (err) {
+      // The full error stays in the server log; the dashboard gets a message
+      // it can show rather than a bare 500.
+      this.logger.error(
+        `Financial Log ${year} could not be built: ${(err as Error).message}`,
+        (err as Error).stack,
+      );
+      throw new InternalServerErrorException(
+        `The ${year} Financial Log could not be built. Please try again in a minute; the error has been logged.`,
+      );
+    }
+    res.set({
+      'Content-Type':
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="${log.fileName}"`,
+      'Cache-Control': 'no-store',
+      // Lets the dashboard warn if a total failed to reconcile.
+      'X-Financial-Log-Reconciled': log.reconciled ? 'true' : 'false',
+      'Access-Control-Expose-Headers': 'Content-Disposition, X-Financial-Log-Reconciled',
+    });
+    return new StreamableFile(Buffer.from(log.file));
   }
 
   // ═══════════════════════════════════════════════════
