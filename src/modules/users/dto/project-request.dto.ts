@@ -8,6 +8,9 @@ import {
   MinLength,
   IsNotEmpty,
   IsOptional,
+  IsInt,
+  Matches,
+  Min,
 } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { ServiceType, ProjectCategory } from '@prisma/client';
@@ -230,4 +233,33 @@ export class CreateProjectRequestDto {
   @IsString()
   @IsOptional()
   additionalNotes?: string;
+
+  // ── Promotion (architectural specials) ─────────────────────────────────
+  // Sent when the visitor arrived through /new-project?promo=CODE. The server
+  // re-checks that the promotion is still open and that the terms version is
+  // the current one; see PromotionSubmissionsService.resolveClaim.
+
+  @IsString()
+  @IsOptional()
+  @Matches(/^[A-Za-z0-9-]{2,24}$/)
+  promotionCode?: string;
+
+  @Transform(({ obj }) => {
+    const raw = obj?.promotionTermsVersion;
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    return Number(raw);
+  })
+  @IsInt()
+  @Min(1)
+  @IsOptional()
+  promotionTermsVersion?: number;
+
+  @Transform(({ obj }) => {
+    const raw = obj?.promotionTermsAccepted;
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    return raw === true || raw === 'true';
+  })
+  @IsBoolean()
+  @IsOptional()
+  promotionTermsAccepted?: boolean;
 }

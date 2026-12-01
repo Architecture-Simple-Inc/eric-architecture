@@ -17,7 +17,8 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { StripeService } from '../payment/stripe.service';
 import { PaymentService } from '../payment/payment.service';
 import { AddressDto, CartLineDto, CheckoutDto, QuoteDto } from './dto/checkout.dto';
-import { DEFAULT_PLAN_LICENSE_TEXT } from './catalog.constants';
+import { licenseRequired } from './catalog.constants';
+import { defaultPlanLicenseText } from './plan-license';
 import {
   allocate,
   formatOrderNumber,
@@ -30,10 +31,15 @@ import {
   tokenMatches,
 } from './shop.util';
 import { ShopEmailsService } from './shop-emails.service';
+import { ShopPromotionsService } from '../promotions/shop-promotions.service';
+import {
+  depositVerificationUrl,
+  isClearing,
+  type IntentLike,
+  type IntentState,
+} from '../payment/payment-intent-state';
 
 export const SHOP_INTENT_KIND = 'shop_order';
-const SHIPPING_SETTING_KEY = 'shop_flat_shipping_usd';
-const DEFAULT_SHIPPING_USD = 17;
 const STRIPE_MIN_CENTS = 50;
 
 export interface PricedLine {
@@ -55,12 +61,29 @@ export interface PricedLine {
   taxCode: string;
   requiresLicense: boolean;
   licenseText: string | null;
+  /** The product's own price; `unitCents` is lower when a promotion applies. */
+  regularUnitCents: number;
+  /** The Shop promotion this line is priced under, if any. */
+  promotion: {
+    id: string;
+    code: string;
+    title: string;
+    summary: string;
+    termsText: string;
+    allowCodeStacking: boolean;
+  } | null;
+  /** (regular − promotional) × quantity. */
+  promotionDiscountCents: number;
+  /** Why a live promotion did not apply to this line (units all claimed). */
+  promotionNote: string | null;
 }
 
 export interface PricedBasket {
   lines: PricedLine[];
   subtotalCents: number;
   discountCents: number;
+  /** Already reflected in subtotalCents; reported, never subtracted again. */
+  promotionDiscountCents: number;
   shippingCents: number;
   hasPhysical: boolean;
   discount: DiscountCode | null;
@@ -88,12 +111,13 @@ export class ShopCheckoutService implements OnModuleInit {
     private readonly payments: PaymentService,
     private readonly config: ConfigService,
     private readonly emails: ShopEmailsService,
+    private readonly shopPromotions: ShopPromotionsService,
   ) {}
 
   onModuleInit() {
     // Stripe's webhook lands in PaymentService; shop payments come back here.
-    this.payments.registerPaymentIntentHandler(SHOP_INTENT_KIND, (intent) =>
-      this.handleSucceededIntent(intent),
+    this.payments.registerPaymentIntentHandler(SHOP_INTENT_KIND, (intent, state) =>
+      this.handleIntent(intent, state),
     );
   }
 
@@ -102,14 +126,6 @@ export class ShopCheckoutService implements OnModuleInit {
   }
 
   // ───────────────────────────────────────────── Pricing
-
-  async shippingCents(): Promise<number> {
-    const setting = await this.prisma.siteSettings.findUnique({
-      where: { key: SHIPPING_SETTING_KEY },
-    });
-    const parsed = setting ? parseFloat(setting.value) : NaN;
-    return toCents(Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_SHIPPING_USD);
-  }
 
   /**
    * Price a bag from the products as they are now. Nothing the browser says
@@ -126,6 +142,10 @@ export class ShopCheckoutService implements OnModuleInit {
       },
     });
     const byId = new Map(products.map((p) => [p.id, p]));
+    // Live Shop promotions on these products, with the units each has left.
+    const offers = await this.shopPromotions.offersFor(
+      products.filter((p) => !p.deletedAt && p.status === ProductStatus.ACTIVE),
+    );
 
     const problems: PricedBasket['problems'] = [];
     const lines: PricedLine[] = [];
@@ -138,6 +158,8 @@ export class ShopCheckoutService implements OnModuleInit {
       merged.set(key, prev ? { ...prev, quantity: prev.quantity + item.quantity } : { ...item });
     }
 
+    // Read once, and only if a plan is in the bag.
+    let planLicense: string | undefined;
     for (const item of merged.values()) {
       const variantId = item.variantId ?? null;
       const product = byId.get(item.productId);
@@ -181,7 +203,21 @@ export class ShopCheckoutService implements OnModuleInit {
         continue;
       }
 
-      const unitCents = toCents(product.price);
+      // A live promotion sets the price — unless its units are all claimed,
+      // when the regular price applies. Asking for more than are left is
+      // refused rather than quietly mixing prices on one line.
+      const regularUnitCents = toCents(product.price);
+      const offer = offers.get(product.id);
+      if (offer && offer.remaining !== null && offer.remaining > 0 && offer.remaining < item.quantity) {
+        problems.push({
+          productId: product.id,
+          variantId,
+          message: `${product.title}: only ${offer.remaining} left at the promotional price. Reduce the quantity to ${offer.remaining}.`,
+        });
+        continue;
+      }
+      const applied = !!offer && (offer.remaining === null || offer.remaining >= item.quantity);
+      const unitCents = applied ? offer.promoCents : regularUnitCents;
       lines.push({
         reference: `L${lines.length + 1}`,
         productId: product.id,
@@ -194,27 +230,63 @@ export class ShopCheckoutService implements OnModuleInit {
         color: variant?.color ?? null,
         imageUrl: product.images[0]?.url ?? null,
         unitCents,
-        unitCostCents: toCents(product.unitCost),
+        // Downloads cost the studio nothing to deliver, whatever an older
+        // product still has on file.
+        unitCostCents: isPhysical ? toCents(product.unitCost) : 0,
         quantity: item.quantity,
         subtotalCents: unitCents * item.quantity,
         discountCents: 0,
         taxCode:
           product.taxCode || (isPhysical ? TAX_CODES.physical : TAX_CODES.digital),
-        requiresLicense: product.requiresLicense,
-        licenseText: product.requiresLicense
-          ? product.licenseText || DEFAULT_PLAN_LICENSE_TEXT
+        requiresLicense: licenseRequired(product.itemType),
+        licenseText: licenseRequired(product.itemType)
+          ? product.licenseText || (planLicense ??= await defaultPlanLicenseText(this.prisma))
           : null,
+        regularUnitCents,
+        promotion: applied
+          ? {
+              id: offer.promotionId,
+              code: offer.code,
+              title: offer.title,
+              summary: offer.summary,
+              termsText: offer.termsText,
+              allowCodeStacking: offer.allowCodeStacking,
+            }
+          : null,
+        promotionDiscountCents: applied
+          ? (regularUnitCents - offer.promoCents) * item.quantity
+          : 0,
+        promotionNote:
+          offer && !applied
+            ? 'The promotional units have all been claimed; the regular price applies.'
+            : null,
       });
     }
 
     const subtotalCents = lines.reduce((s, l) => s + l.subtotalCents, 0);
     const hasPhysical = lines.some((l) => l.fulfillment === ProductFulfillment.PHYSICAL);
 
-    const { discount, discountCents, message } = await this.applyDiscount(
-      discountCode,
-      subtotalCents,
+    // A discount code applies to regular-priced lines, and to promotional
+    // ones only where that promotion allows stacking (off by default).
+    const eligible = lines.map((l) => !l.promotion || l.promotion.allowCodeStacking);
+    const eligibleSubtotal = lines.reduce(
+      (s, l, i) => s + (eligible[i] ? l.subtotalCents : 0),
+      0,
     );
-    allocate(discountCents, lines.map((l) => l.subtotalCents)).forEach((d, i) => {
+    let { discount, discountCents, message } = await this.applyDiscount(
+      discountCode,
+      eligibleSubtotal,
+    );
+    if (discountCode?.trim() && eligibleSubtotal === 0 && lines.some((l) => l.promotion)) {
+      discount = null;
+      discountCents = 0;
+      message =
+        "That discount code can't be combined with the promotional price on the items in your bag.";
+    }
+    allocate(
+      discountCents,
+      lines.map((l, i) => (eligible[i] ? l.subtotalCents : 0)),
+    ).forEach((d, i) => {
       lines[i].discountCents = d;
     });
 
@@ -222,7 +294,10 @@ export class ShopCheckoutService implements OnModuleInit {
       lines,
       subtotalCents,
       discountCents,
-      shippingCents: hasPhysical ? await this.shippingCents() : 0,
+      promotionDiscountCents: lines.reduce((s, l) => s + l.promotionDiscountCents, 0),
+      // The studio ships free. (A flat rate used to be read from the
+      // shop_flat_shipping_usd site setting; it no longer applies.)
+      shippingCents: 0,
       hasPhysical,
       discount,
       discountMessage: message,
@@ -328,14 +403,27 @@ export class ShopCheckoutService implements OnModuleInit {
         color: l.color,
         imageUrl: l.imageUrl,
         unitPrice: l.unitCents / 100,
+        regularUnitPrice: l.regularUnitCents / 100,
         quantity: l.quantity,
         lineTotal: l.subtotalCents / 100,
         requiresLicense: l.requiresLicense,
         licenseText: l.licenseText,
+        promotion: l.promotion
+          ? {
+              code: l.promotion.code,
+              title: l.promotion.title,
+              summary: l.promotion.summary,
+              termsText: l.promotion.termsText,
+              allowCodeStacking: l.promotion.allowCodeStacking,
+            }
+          : null,
+        promotionNote: l.promotionNote,
       })),
       problems: basket.problems,
       subtotal: basket.subtotalCents / 100,
       discount: basket.discountCents / 100,
+      /** Savings already included in the line prices, for display. */
+      promotionDiscount: basket.promotionDiscountCents / 100,
       discountCode: basket.discount?.code ?? null,
       discountMessage: basket.discountMessage,
       shipping: basket.shippingCents / 100,
@@ -402,7 +490,15 @@ export class ShopCheckoutService implements OnModuleInit {
     });
     const now = new Date();
 
-    const order = await this.prisma.shopOrder.create({
+    // The order (and with it the hold on any promotional units) is created
+    // in the same transaction that locks those promotions and re-checks the
+    // units — so the last unit cannot go to two buyers.
+    const claims = basket.lines
+      .filter((l) => l.promotion)
+      .map((l) => ({ promotionId: l.promotion!.id, quantity: l.quantity, title: l.title }));
+    const order = await this.prisma.$transaction(async (tx) => {
+      await this.shopPromotions.lockAndVerify(tx, claims);
+      return tx.shopOrder.create({
       data: {
         userId,
         email: dto.email.trim().toLowerCase(),
@@ -422,6 +518,7 @@ export class ShopCheckoutService implements OnModuleInit {
         ),
         discountCodeId: basket.discount?.id ?? null,
         discountCodeText: basket.discount?.code ?? null,
+        promotionDiscountTotal: fromCents(basket.promotionDiscountCents),
         stripeTaxCalculationId: tax.calculationId,
         accessToken: newAccessToken(),
         items: {
@@ -441,9 +538,15 @@ export class ShopCheckoutService implements OnModuleInit {
             lineTax: fromCents(tax.lineTaxCents[i] ?? 0),
             licenseAcceptedAt: l.requiresLicense ? now : null,
             licenseText: l.licenseText,
+            promotionId: l.promotion?.id ?? null,
+            promotionCode: l.promotion?.code ?? null,
+            regularUnitPrice: l.promotion ? fromCents(l.regularUnitCents) : null,
+            promotionDiscount: fromCents(l.promotionDiscountCents),
+            promotionTermsText: l.promotion?.termsText ?? null,
           })),
         },
       },
+      });
     });
 
     const orderNumber = formatOrderNumber(order.number, order.createdAt);
@@ -500,12 +603,66 @@ export class ShopCheckoutService implements OnModuleInit {
     });
   }
 
-  // ───────────────────────────────────────────── Payment succeeded
+  // ───────────────────────────────────────────── Payment
 
-  private async handleSucceededIntent(intent: any) {
-    const orderId = intent?.metadata?.orderId;
+  private async handleIntent(intent: IntentLike, state: IntentState) {
+    const orderId = intent.metadata?.orderId;
     if (!orderId) return;
-    await this.markPaid(orderId, intent);
+    if (state === 'succeeded') return this.markPaid(orderId, intent);
+    if (isClearing(state)) return this.markProcessing(orderId, intent);
+    if (state === 'failed') return this.markPaymentFailed(orderId, intent);
+  }
+
+  /**
+   * A bank payment is on its way. The order is placed — the buyer sees it in
+   * their orders, and the abandoned-checkout cleanup leaves it alone — but
+   * nothing ships, downloads, leaves stock or counts as a sale until the
+   * money clears and markPaid runs.
+   */
+  async markProcessing(orderId: string, intent: IntentLike) {
+    const order = await this.prisma.shopOrder.findUnique({ where: { id: orderId } });
+    if (!order) return;
+    if (order.stripePaymentIntentId && order.stripePaymentIntentId !== intent.id) {
+      this.logger.warn(`Order ${orderId} has a bank payment on unexpected PaymentIntent ${intent.id}`);
+      return;
+    }
+    // CANCELED too: the cleanup may have closed the order while the buyer was
+    // still at the bank.
+    const { count } = await this.prisma.shopOrder.updateMany({
+      where: {
+        id: orderId,
+        status: { in: [ShopOrderStatus.PENDING_PAYMENT, ShopOrderStatus.CANCELED] },
+      },
+      data: { status: ShopOrderStatus.PAYMENT_PROCESSING, canceledAt: null },
+    });
+    if (!count) return;
+
+    const orderNumber = formatOrderNumber(order.number, order.createdAt);
+    this.logger.log(`Shop order ${orderNumber}: bank payment processing`);
+    try {
+      await this.emails.sendBankPaymentProcessing(orderId, depositVerificationUrl(intent));
+    } catch (err) {
+      this.logger.error(`Processing email for ${orderNumber} failed: ${(err as Error).message}`);
+    }
+  }
+
+  /** The buyer's bank returned the payment: the order is cancelled. */
+  async markPaymentFailed(orderId: string, intent: IntentLike) {
+    const { count } = await this.prisma.shopOrder.updateMany({
+      where: {
+        id: orderId,
+        status: ShopOrderStatus.PAYMENT_PROCESSING,
+        stripePaymentIntentId: intent.id,
+      },
+      data: { status: ShopOrderStatus.CANCELED, canceledAt: new Date() },
+    });
+    if (!count) return;
+    this.logger.warn(`Shop order ${orderId}: bank payment ${intent.id} failed; order cancelled`);
+    try {
+      await this.emails.sendBankPaymentFailed(orderId);
+    } catch (err) {
+      this.logger.error(`Payment-failed email for ${orderId} failed: ${(err as Error).message}`);
+    }
   }
 
   /**
@@ -537,13 +694,21 @@ export class ShopCheckoutService implements OnModuleInit {
     }
 
     const orderNumber = formatOrderNumber(order.number, order.createdAt);
+    let closedPromotions: string[] = [];
     const transitioned = await this.prisma.$transaction(async (tx) => {
       // A payment can succeed after the cleanup job cancelled the order (the
-      // buyer paid in an old tab), so CANCELED is accepted here too.
+      // buyer paid in an old tab), so CANCELED is accepted here too — as is a
+      // bank payment that has been processing.
       const { count } = await tx.shopOrder.updateMany({
         where: {
           id: orderId,
-          status: { in: [ShopOrderStatus.PENDING_PAYMENT, ShopOrderStatus.CANCELED] },
+          status: {
+            in: [
+              ShopOrderStatus.PENDING_PAYMENT,
+              ShopOrderStatus.PAYMENT_PROCESSING,
+              ShopOrderStatus.CANCELED,
+            ],
+          },
         },
         data: {
           status: ShopOrderStatus.PAID,
@@ -575,10 +740,15 @@ export class ShopCheckoutService implements OnModuleInit {
           data: { timesRedeemed: { increment: 1 } },
         });
       }
+
+      // Held units become sold; a promotion that is now used up closes here
+      // and the regular price returns.
+      closedPromotions = await this.shopPromotions.recordSale(tx, order.items);
       return true;
     });
 
     if (!transitioned) return;
+    await this.shopPromotions.afterSale(closedPromotions);
     this.logger.log(`Shop order ${orderNumber} paid`);
 
     // After the commit: none of these may undo a payment that has happened.

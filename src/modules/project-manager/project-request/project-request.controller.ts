@@ -487,6 +487,37 @@ export class ProjectRequestController {
     return this.projectRequestService.decideInquiry(id, decision, user);
   }
 
+  // ========================================
+  // PROMOTIONAL SUBMISSIONS
+  // ========================================
+
+  @Get(':id/promotion')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'PROJECT_MANAGER', 'DRAFTER', 'EMPLOYEE')
+  async getPromotion(
+    @Param('id') id: string,
+    @CurrentUser() user: client.User,
+  ) {
+    return {
+      success: true,
+      data: await this.projectRequestService.getPromotionForProject(id, user),
+    };
+  }
+
+  @Patch(':id/promotion-decision')
+  @Roles(
+    client.UserRole.SUPER_ADMIN,
+    client.UserRole.ADMIN,
+    client.UserRole.PROJECT_MANAGER,
+  )
+  @HttpCode(HttpStatus.OK)
+  async decidePromotion(
+    @Param('id') id: string,
+    @Body('decision') decision: 'ACCEPT' | 'DECLINE',
+    @CurrentUser() user: client.User,
+  ) {
+    return this.projectRequestService.decidePromotion(id, decision, user);
+  }
+
   @Post(':id/resend-invite')
   @Roles(
     client.UserRole.SUPER_ADMIN,

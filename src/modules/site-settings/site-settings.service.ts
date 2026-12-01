@@ -23,6 +23,30 @@ const DEFAULT_OFFICE_HOURS = {
 
 const YOUTUBE_CHANNEL_URL_KEY = 'youtube_channel_url';
 
+const BUSINESS_TIMEZONE_KEY = 'business_timezone';
+/** The studio is in California; used until a time zone is saved. */
+export const DEFAULT_BUSINESS_TIMEZONE = 'America/Los_Angeles';
+
+/** True for an IANA zone name the runtime understands, e.g. America/New_York. */
+export function isValidTimeZone(zone: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
+    return /^[A-Za-z_]+(\/[A-Za-z0-9_+-]+)+$|^UTC$/.test(zone);
+  } catch {
+    return false;
+  }
+}
+
+const GOOGLE_REVIEW_URL_KEY = 'google_review_url';
+const REVIEW_REQUESTS_AUTO_KEY = 'review_requests_auto';
+
+export interface ReviewRequestSettings {
+  /** The Google Business Profile "write a review" link, or "" when unset. */
+  googleReviewUrl: string;
+  /** Send the review email automatically when a contract is completed. */
+  autoSend: boolean;
+}
+
 export interface OfficeHours {
   /** "HH:MM", 24-hour. */
   start: string;
@@ -152,6 +176,56 @@ export class SiteSettingsService {
       "The firm's YouTube channel, linked from the Media Center",
     );
     return this.getYoutubeChannelUrl();
+  }
+
+  /**
+   * The time zone promotion start and end times are entered and shown in, so
+   * "ends Dec 31 at 11:59 PM" means the studio's midnight for everyone.
+   */
+  async getBusinessTimezone(): Promise<string> {
+    const saved = await this.get(BUSINESS_TIMEZONE_KEY);
+    return saved && isValidTimeZone(saved) ? saved : DEFAULT_BUSINESS_TIMEZONE;
+  }
+
+  async setBusinessTimezone(zone: string): Promise<string> {
+    await this.set(
+      BUSINESS_TIMEZONE_KEY,
+      zone,
+      'Time zone promotion dates are entered and displayed in',
+    );
+    return this.getBusinessTimezone();
+  }
+
+  /**
+   * Google review request settings. Automatic sending is on unless it has been
+   * explicitly switched off, so the feature works as soon as a link is saved.
+   */
+  async getReviewRequestSettings(): Promise<ReviewRequestSettings> {
+    const [url, auto] = await Promise.all([
+      this.get(GOOGLE_REVIEW_URL_KEY),
+      this.get(REVIEW_REQUESTS_AUTO_KEY),
+    ]);
+    return { googleReviewUrl: url ?? '', autoSend: auto !== 'false' };
+  }
+
+  async setReviewRequestSettings(
+    patch: Partial<ReviewRequestSettings>,
+  ): Promise<ReviewRequestSettings> {
+    if (patch.googleReviewUrl !== undefined) {
+      await this.set(
+        GOOGLE_REVIEW_URL_KEY,
+        String(patch.googleReviewUrl).trim(),
+        'Google Business Profile review link used in review request emails',
+      );
+    }
+    if (patch.autoSend !== undefined) {
+      await this.set(
+        REVIEW_REQUESTS_AUTO_KEY,
+        patch.autoSend ? 'true' : 'false',
+        'Send the Google review email automatically when a contract is completed',
+      );
+    }
+    return this.getReviewRequestSettings();
   }
 
   /**

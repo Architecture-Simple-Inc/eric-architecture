@@ -17,6 +17,11 @@ import { CreateInvoiceDto } from './dto/invoice.dto';
 import { StripeService } from 'src/modules/payment/stripe.service';
 import { NotificationService } from 'src/modules/notification/notification.service';
 import { clientProjectLink } from 'src/common/notification-links';
+import {
+  intentState,
+  type IntentLike,
+  type IntentState,
+} from 'src/modules/payment/payment-intent-state';
 
 /** Who may raise a bill against a project, and cancel one before it is paid. */
 const INVOICE_MANAGERS = new Set<UserRole>([
@@ -165,6 +170,15 @@ export class InvoiceService {
       throw new BadRequestException('That invoice is already cancelled');
     }
 
+    // The client's bank payment is already on its way and cannot be called
+    // back. Once it clears this becomes a paid invoice; if it fails, an unpaid
+    // one, and either can then be cancelled as usual.
+    if (invoice.status === InvoiceStatus.PROCESSING) {
+      throw new BadRequestException(
+        "The client's bank payment for this invoice is still clearing. It can be cancelled once it clears or fails.",
+      );
+    }
+
     if (invoice.status === InvoiceStatus.PAID) {
       if (user.role !== UserRole.SUPER_ADMIN) {
         throw new ForbiddenException(
@@ -194,21 +208,16 @@ export class InvoiceService {
   }
 
   /**
-   * Starts a Stripe checkout for an invoice and hands back the URL to send the
-   * client to.
+   * Starts a payment for an invoice in the site's own payment window (card or
+   * bank), and hands back the secret that window needs.
    *
-   * The invoice carries its own `stripeSessionId` rather than borrowing a
-   * `Payment` row: that model requires a `proposalId`, and an invoice settles
-   * no contract — inventing a proposal link to satisfy the column would put
-   * invoice money into contract totals, which is exactly what these are meant
-   * to be kept apart from.
+   * The invoice carries its own `stripePaymentIntentId` rather than borrowing
+   * a `Payment` row: that model requires a `proposalId`, and an invoice
+   * settles no contract — inventing a proposal link to satisfy the column
+   * would put invoice money into contract totals, which is exactly what these
+   * are meant to be kept apart from.
    */
-  async createCheckoutSession(
-    projectId: string,
-    invoiceId: string,
-    user: User,
-    frontendUrl: string,
-  ) {
+  async createPaymentIntent(projectId: string, invoiceId: string, user: User) {
     const invoice = await this.prisma.invoice.findUnique({
       where: { id: invoiceId },
       include: {
@@ -235,15 +244,22 @@ export class InvoiceService {
     if (invoice.status === InvoiceStatus.PAID) {
       throw new BadRequestException('That invoice has already been paid');
     }
+    if (invoice.status === InvoiceStatus.PROCESSING) {
+      throw new BadRequestException(
+        'A bank payment for this invoice is already on its way. It usually clears within 4 business days.',
+      );
+    }
 
-    const base = frontendUrl.replace(/\/$/, '');
-    const session = await this.stripe.createCheckoutSession({
+    // An earlier attempt the client walked away from is closed first, so
+    // there is only ever one way to pay this bill at a time.
+    if (invoice.stripePaymentIntentId) {
+      await this.stripe.cancelPaymentIntent(invoice.stripePaymentIntentId);
+    }
+
+    const description = `Invoice: ${invoice.name} — ${invoice.projectRequest.projectName || 'Project'}`;
+    const intent = await this.stripe.createPaymentIntent({
       amount: Number(invoice.amount),
-      projectName: invoice.projectRequest.projectName || 'Project',
-      stageName: invoice.name,
-      paymentType: 'INVOICE',
-      successUrl: `${base}/user-dashboard?project=${projectId}&tab=meetings&invoice=${invoice.id}&paid=1`,
-      cancelUrl: `${base}/user-dashboard?project=${projectId}&tab=meetings&invoice=${invoice.id}`,
+      description,
       // What the webhook keys off. `invoiceId` is what tells it this is an
       // invoice rather than a contract payment.
       metadata: {
@@ -255,10 +271,80 @@ export class InvoiceService {
 
     await this.prisma.invoice.update({
       where: { id: invoice.id },
-      data: { stripeSessionId: session.sessionId },
+      data: { stripePaymentIntentId: intent.id },
     });
 
-    return { sessionId: session.sessionId, checkoutUrl: session.url };
+    return {
+      invoiceId: invoice.id,
+      clientSecret: intent.clientSecret,
+      amount: Number(invoice.amount),
+      description,
+    };
+  }
+
+  /**
+   * Moves an invoice along as its payment does. Returns what changed, so the
+   * caller can tell the client — or null when nothing did.
+   *
+   *   succeeded              paid (from unpaid or processing)
+   *   processing / deposits  processing: a bank payment is on its way
+   *   failed                 back to unpaid, if it had been processing — a
+   *                          card declined at checkout never got that far
+   */
+  async applyIntent(
+    invoiceId: string,
+    intent: IntentLike,
+    state: IntentState = intentState(intent),
+  ): Promise<'paid' | 'processing' | 'failed' | null> {
+    const invoice = await this.prisma.invoice.findUnique({
+      where: { id: invoiceId },
+      select: { id: true, status: true },
+    });
+    if (!invoice) {
+      this.logger.warn(
+        `PaymentIntent ${intent.id} names unknown invoice ${invoiceId}`,
+      );
+      return null;
+    }
+
+    if (state === 'succeeded') {
+      if (invoice.status === InvoiceStatus.PAID) return null;
+      if (invoice.status === InvoiceStatus.CANCELLED) {
+        // Money arrived for a bill withdrawn while it was on its way. Not
+        // something to retry; finance has to refund it by hand.
+        this.logger.error(
+          `Invoice ${invoiceId} was cancelled but PaymentIntent ${intent.id} paid it — refund needed`,
+        );
+        return null;
+      }
+      await this.markPaid(invoiceId, intent.id);
+      return 'paid';
+    }
+
+    if (state === 'processing' || state === 'verify_deposits') {
+      const { count } = await this.prisma.invoice.updateMany({
+        where: { id: invoiceId, status: InvoiceStatus.SENT },
+        data: {
+          status: InvoiceStatus.PROCESSING,
+          stripePaymentIntentId: intent.id,
+        },
+      });
+      return count ? 'processing' : null;
+    }
+
+    if (state === 'failed') {
+      const { count } = await this.prisma.invoice.updateMany({
+        where: {
+          id: invoiceId,
+          status: InvoiceStatus.PROCESSING,
+          stripePaymentIntentId: intent.id,
+        },
+        data: { status: InvoiceStatus.SENT },
+      });
+      return count ? 'failed' : null;
+    }
+
+    return null;
   }
 
   /**
@@ -318,6 +404,7 @@ export class InvoiceService {
         projectRequestId: true,
         status: true,
         stripeSessionId: true,
+        stripePaymentIntentId: true,
         projectRequest: { select: { userId: true } },
       },
     });
@@ -331,6 +418,28 @@ export class InvoiceService {
       throw new ForbiddenException('Not authorized to view this invoice');
     }
 
+    // Paid in the site's payment window: read where the payment stands.
+    const awaiting =
+      invoice.status === InvoiceStatus.SENT ||
+      invoice.status === InvoiceStatus.PROCESSING;
+    if (awaiting && invoice.stripePaymentIntentId) {
+      try {
+        const intent = await this.stripe.retrievePaymentIntent(
+          invoice.stripePaymentIntentId,
+        );
+        await this.applyIntent(invoiceId, intent);
+      } catch (error) {
+        this.logger.error(
+          `Could not verify invoice ${invoiceId} with Stripe`,
+          error as Error,
+        );
+      }
+      return this.prisma.invoice.findUnique({
+        where: { id: invoiceId },
+        select: this.invoiceSelect,
+      });
+    }
+
     // Already settled, or never sent to Stripe: nothing to ask about.
     if (invoice.status !== InvoiceStatus.SENT || !invoice.stripeSessionId) {
       return this.prisma.invoice.findUnique({
@@ -339,6 +448,8 @@ export class InvoiceService {
       });
     }
 
+    // Paid on Stripe's hosted checkout page, as invoices were before the
+    // payment window: ask about the session.
     try {
       const session = await this.stripe.retrieveSession(invoice.stripeSessionId);
       if (session.payment_status === 'paid') {

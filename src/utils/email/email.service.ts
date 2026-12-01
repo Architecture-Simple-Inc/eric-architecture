@@ -14,6 +14,23 @@ export type Mailbox = 'contact' | 'project' | 'finance';
 
 const DEFAULT_MAILBOX: Mailbox = 'project';
 
+/** A file sent with an email, e.g. a PDF receipt. */
+export interface MailAttachment {
+  filename: string;
+  content: Buffer;
+  contentType: string;
+}
+
+/** Escape text for safe interpolation into an HTML email body or attribute. */
+function escapeHtml(value: string): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 interface MailboxConfig {
   transporter: nodemailer.Transporter;
   from: string;
@@ -235,6 +252,7 @@ export class MailerService {
       replyTo?: string;
       cc?: string | string[];
       bcc?: string | string[];
+      attachments?: MailAttachment[];
     },
   ): Promise<void> {
     const token = await this.getGraphToken();
@@ -249,6 +267,16 @@ export class MailerService {
       ccRecipients: this.toRecipients(options.cc),
       bccRecipients: this.toRecipients(options.bcc),
       replyTo: this.toRecipients(options.replyTo),
+      ...(options.attachments?.length
+        ? {
+            attachments: options.attachments.map((a) => ({
+              '@odata.type': '#microsoft.graph.fileAttachment',
+              name: a.filename,
+              contentType: a.contentType,
+              contentBytes: a.content.toString('base64'),
+            })),
+          }
+        : {}),
     };
 
     const response = await fetch(
@@ -1027,6 +1055,66 @@ Architecture Simple Inc.`;
   }
 
   /**
+   * The Google review invitation, built separately from sending so the
+   * dashboard can preview exactly what the client will receive.
+   *
+   * Deliberately neutral: the same message goes to every completed project,
+   * with no incentive and no "only if you were happy" filtering — Google's
+   * review policy forbids both.
+   */
+  buildReviewRequestEmail(clientFirstName: string, reviewUrl: string) {
+    const name = escapeHtml(clientFirstName?.trim() || 'there');
+    const url = escapeHtml(reviewUrl);
+    const subject = 'Thank You for Working With Architecture Simple';
+
+    const html = `
+    <div style="font-family: 'Segoe UI', Arial, Helvetica, sans-serif; max-width: 600px; margin: 0 auto; background: #fff; color: #1f2937;">
+      <div style="padding: 40px 36px 8px; font-size: 15px; line-height: 1.7;">
+        <p>Hi ${name},</p>
+        <p>Thank you for trusting Architecture Simple with your project. It was a pleasure working with you.</p>
+        <p>We&rsquo;d appreciate hearing about your experience. Your feedback helps us improve and helps others learn about our services.</p>
+        <div style="text-align: center; margin: 32px 0;">
+          <a href="${url}" style="display: inline-block; background: #000; color: #fff; text-decoration: none; padding: 14px 36px; border-radius: 6px; font-size: 15px; font-weight: 600;">
+            Leave a Google Review
+          </a>
+        </div>
+        <p>Thank you again for being part of Architecture Simple.</p>
+        <p style="margin-top: 28px;"><strong>Architecture Simple</strong><br/>Keep It Simple.</p>
+      </div>
+      <div style="border-top: 1px solid #e5e7eb; padding: 16px 36px; text-align: center;">
+        <p style="font-size: 12px; color: #9ca3af; margin: 0;">&copy; ${this.getCurrentYear()} Architecture Simple Inc.</p>
+      </div>
+    </div>`;
+
+    const text = `Hi ${clientFirstName?.trim() || 'there'},
+
+Thank you for trusting Architecture Simple with your project. It was a pleasure working with you.
+
+We'd appreciate hearing about your experience. Your feedback helps us improve and helps others learn about our services.
+
+Leave a Google Review: ${reviewUrl}
+
+Thank you again for being part of Architecture Simple.
+
+Architecture Simple
+Keep It Simple.`;
+
+    return { subject, html, text };
+  }
+
+  async sendReviewRequest(
+    to: string,
+    clientFirstName: string,
+    reviewUrl: string,
+  ): Promise<void> {
+    const { subject, html, text } = this.buildReviewRequestEmail(
+      clientFirstName,
+      reviewUrl,
+    );
+    await this.sendMail({ to, subject, html, text, mailbox: 'project' });
+  }
+
+  /**
    * Sent when the studio DECLINES an inquiry. When a consultation fee was
    * paid, `amount` is passed and the refund paragraph is included.
    */
@@ -1420,6 +1508,7 @@ Dashboard: ${data.dashboardUrl}
     cc?: string | string[];
     bcc?: string | string[];
     mailbox?: Mailbox;
+    attachments?: MailAttachment[];
   }): Promise<void> {
     const mailbox = options.mailbox ?? DEFAULT_MAILBOX;
     const config = this.mailboxes[mailbox];
@@ -1443,6 +1532,11 @@ Dashboard: ${data.dashboardUrl}
         html: options.html,
         text: options.text || options.html.replace(/<[^>]+>/g, ''),
         replyTo: options.replyTo,
+        attachments: options.attachments?.map((a) => ({
+          filename: a.filename,
+          content: a.content,
+          contentType: a.contentType,
+        })),
       };
 
       const info = await transporter.sendMail(mailOptions);

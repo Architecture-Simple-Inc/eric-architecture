@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { CloudinaryStrategy } from 'src/upload/strategies/cloudinary.strategy';
 import { FileOptimizerService } from 'src/utils/optimizer/file-optimizer.service';
 import { MailerModule } from 'src/utils/email/email.module';
+import { PromotionsModule } from '../promotions/promotions.module';
 import { PaymentModule } from '../payment/payment.module';
 import { ProductsController } from './products.controller';
 import { ProductsService } from './products.service';
@@ -22,7 +23,8 @@ import { ShopAdminService } from './shop-admin.service';
  * and are handed back here (see ShopCheckoutService.onModuleInit).
  */
 @Module({
-  imports: [PaymentModule, MailerModule],
+  // PromotionsModule: Shop promotions price items and hold their units.
+  imports: [PaymentModule, MailerModule, PromotionsModule],
   controllers: [
     ProductsController,
     StudioVideosController,

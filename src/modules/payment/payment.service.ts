@@ -1,10 +1,18 @@
-import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+} from '@nestjs/common';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { StripeService } from './stripe.service';
 import { NotificationService } from '../notification/notification.service';
 import { CreateCheckoutDto } from './dto/create-checkout.dto';
 import {
   User,
+  UserRole,
+  Payment,
   PaymentType,
   PaymentStatus,
   ProposalStatus,
@@ -13,12 +21,42 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { clientProjectLink } from 'src/common/notification-links';
 import { InvoiceService } from '../project-manager/invoice/invoice.service';
+import {
+  intentState,
+  isClearing,
+  type IntentLike,
+  type IntentState,
+} from './payment-intent-state';
 
 /**
- * Handles a succeeded PaymentIntent that another module created. Keyed by the
- * intent's `metadata.kind`; see `registerPaymentIntentHandler`.
+ * Handles a PaymentIntent that another module created, whenever it moves.
+ * Keyed by the intent's `metadata.kind`; see `registerPaymentIntentHandler`.
  */
-export type PaymentIntentHandler = (paymentIntent: any) => Promise<void>;
+export type PaymentIntentHandler = (
+  paymentIntent: IntentLike,
+  state: IntentState,
+) => Promise<void>;
+
+/**
+ * Staff who may see any project's payment status. Everyone else sees only
+ * projects they are the client of.
+ */
+const PAYMENT_STATUS_STAFF = new Set<UserRole>([
+  UserRole.SUPER_ADMIN,
+  UserRole.ADMIN,
+  UserRole.FINANCE,
+  UserRole.PROJECT_MANAGER,
+  UserRole.HIGHER_MANAGER,
+]);
+
+/** Stripe events that report a PaymentIntent moving. */
+const INTENT_EVENTS = new Set([
+  'payment_intent.succeeded',
+  'payment_intent.processing',
+  'payment_intent.requires_action',
+  'payment_intent.payment_failed',
+  'payment_intent.canceled',
+]);
 
 @Injectable()
 export class PaymentService {
@@ -47,11 +85,9 @@ export class PaymentService {
   ) {}
 
   /**
-   * Create a Stripe checkout session and record a pending payment
+   * Checks that a contract payment may be made and works out what it charges.
    */
-  async createCheckout(dto: CreateCheckoutDto, user: User) {
-    const frontendUrl = this.config.get('FRONTEND_URL', 'http://localhost:5173');
-
+  private async preparePayment(dto: CreateCheckoutDto) {
     const paymentType = dto.paymentType === 'LUMP_SUM'
       ? PaymentType.LUMP_SUM
       : PaymentType.INSTALLMENT;
@@ -92,15 +128,25 @@ export class PaymentService {
     // paid. PENDING rows are deliberately not blocking: an abandoned checkout
     // leaves one behind, and treating that as settled would lock the client out
     // of paying at all.
+    //
+    // A bank payment still clearing counts as well: it cannot be called back,
+    // so paying the same phase again would simply pay for it twice.
     const alreadyPaid = await this.prisma.payment.findFirst({
       where: {
         proposalId: dto.proposalId,
-        paymentStatus: PaymentStatus.COMPLETED,
+        paymentStatus: {
+          in: [PaymentStatus.COMPLETED, PaymentStatus.PROCESSING],
+        },
         ...(dto.stageId ? { stageId: dto.stageId } : { paymentType }),
       },
-      select: { id: true, stageName: true },
+      select: { id: true, stageName: true, paymentStatus: true },
     });
 
+    if (alreadyPaid?.paymentStatus === PaymentStatus.PROCESSING) {
+      throw new BadRequestException(
+        `A bank payment for ${alreadyPaid.stageName ? `"${alreadyPaid.stageName}"` : 'this contract'} is already on its way. It usually clears within 4 business days.`,
+      );
+    }
     if (alreadyPaid) {
       throw new BadRequestException(
         alreadyPaid.stageName
@@ -109,7 +155,49 @@ export class PaymentService {
       );
     }
 
-    // Create the payment record first
+    // What is charged is decided here, from the contract, not taken from the
+    // request. The browser's figure used to go straight to Stripe, so a
+    // tampered request could pay any amount for a phase — and a promotional
+    // discount has to be honoured the same way whatever the page sent.
+    const amount = await this.expectedChargeAmount(
+      dto.proposalId,
+      paymentType,
+      dto.stageId || null,
+    );
+    if (Math.abs(amount - Number(dto.amount)) > 0.005) {
+      this.logger.warn(
+        `Checkout for proposal ${dto.proposalId} sent ${dto.amount}; charging the contract amount ${amount}`,
+      );
+    }
+
+    return { paymentType, amount };
+  }
+
+  /**
+   * Starts paying a phase, or the whole contract, in the site's payment
+   * window — by card or bank — and records the payment as pending.
+   *
+   * This replaced Stripe's hosted checkout page, which took cards only and
+   * sent the client away from the site to pay.
+   */
+  async createPaymentIntent(dto: CreateCheckoutDto, user: User) {
+    const paymentType = dto.paymentType === 'LUMP_SUM'
+      ? PaymentType.LUMP_SUM
+      : PaymentType.INSTALLMENT;
+
+    // Earlier attempts at this same payment that were opened and never
+    // finished (a closed window, a second tab) are closed first, so only one
+    // can ever be paid. This runs before the checks below so that one which
+    // turns out to have gone through after all is seen as paid.
+    await this.closeOpenAttempts(
+      user.id,
+      dto.proposalId,
+      dto.stageId || null,
+      paymentType,
+    );
+
+    const { amount } = await this.preparePayment(dto);
+
     const payment = await this.prisma.payment.create({
       data: {
         userId: user.id,
@@ -117,136 +205,280 @@ export class PaymentService {
         proposalId: dto.proposalId,
         stageId: dto.stageId || null,
         stageName: dto.stageName || null,
-        amount: dto.amount,
+        amount,
         paymentType,
         paymentStatus: PaymentStatus.PENDING,
       },
     });
 
-    // Create Stripe checkout session
-    const session = await this.stripeService.createCheckoutSession({
-      amount: dto.amount,
-      projectName: dto.projectName,
-      stageName: dto.stageName,
-      paymentType: dto.paymentType,
-      successUrl: `${frontendUrl}/user-dashboard?payment=success&paymentId=${payment.id}`,
-      cancelUrl: `${frontendUrl}/user-dashboard?payment=cancelled`,
-      metadata: {
-        paymentId: payment.id,
-        userId: user.id,
-        projectRequestId: dto.projectRequestId,
-        proposalId: dto.proposalId,
-        stageId: dto.stageId || '',
-        paymentType: dto.paymentType,
-      },
-    });
+    const description = dto.stageName
+      ? `Payment for ${dto.stageName} — ${dto.projectName}`
+      : `Lump sum payment — ${dto.projectName}`;
+    let intent: { clientSecret: string; id: string };
+    try {
+      intent = await this.stripeService.createPaymentIntent({
+        amount,
+        description,
+        metadata: {
+          paymentId: payment.id,
+          userId: user.id,
+          projectRequestId: dto.projectRequestId,
+          proposalId: dto.proposalId,
+          stageId: dto.stageId || '',
+          paymentType: dto.paymentType,
+        },
+      });
+    } catch (err) {
+      await this.prisma.payment.update({
+        where: { id: payment.id },
+        data: { paymentStatus: PaymentStatus.FAILED },
+      });
+      this.logger.error(
+        `PaymentIntent for payment ${payment.id} failed: ${(err as Error).message}`,
+      );
+      throw new BadRequestException('Payment could not be started. Please try again.');
+    }
 
-    // Update payment with Stripe session ID
     await this.prisma.payment.update({
       where: { id: payment.id },
-      data: { stripeSessionId: session.sessionId },
+      data: { stripePaymentIntentId: intent.id },
     });
 
     return {
       paymentId: payment.id,
-      sessionId: session.sessionId,
-      checkoutUrl: session.url,
+      clientSecret: intent.clientSecret,
+      amount,
+      description,
     };
   }
 
-  /**
-   * Handle Stripe webhook — mark payment as completed
-   */
-  async handleWebhookEvent(event: any) {
-    this.logger.log(`Received Stripe webhook event: ${event.type}`);
-
-    // A payment another module owns. Errors propagate so the controller
-    // answers non-2xx and Stripe retries the delivery.
-    if (event.type === 'payment_intent.succeeded') {
-      const kind = event.data.object?.metadata?.kind;
-      const handler = kind ? this.intentHandlers.get(kind) : undefined;
-      if (handler) {
-        await handler(event.data.object);
-        return;
+  /** Cancels this client's unfinished attempts at the same payment. */
+  private async closeOpenAttempts(
+    userId: string,
+    proposalId: string,
+    stageId: string | null,
+    paymentType: PaymentType,
+  ) {
+    const open = await this.prisma.payment.findMany({
+      where: {
+        userId,
+        proposalId,
+        paymentStatus: PaymentStatus.PENDING,
+        stripePaymentIntentId: { not: null },
+        ...(stageId ? { stageId } : { paymentType }),
+      },
+      select: { id: true, stripePaymentIntentId: true },
+    });
+    for (const p of open) {
+      await this.stripeService.cancelPaymentIntent(p.stripePaymentIntentId!);
+      try {
+        const intent = await this.stripeService.retrievePaymentIntent(
+          p.stripePaymentIntentId!,
+        );
+        await this.applyIntentToPayment(p.id, intent);
+      } catch (err) {
+        this.logger.warn(
+          `Could not check earlier attempt ${p.id}: ${(err as Error).message}`,
+        );
       }
     }
+  }
 
-    let paymentId: string | undefined;
-    let invoiceId: string | undefined;
+  /**
+   * Handle a Stripe webhook.
+   *
+   * Every PaymentIntent event is read the same way: what matters is where the
+   * intent now stands, not which event said so. A bank payment sends several
+   * over a few days — processing, then succeeded or payment_failed.
+   */
+  async handleWebhookEvent(event: { type: string; data: { object: unknown } }) {
+    this.logger.log(`Received Stripe webhook event: ${event.type}`);
 
-    if (event.type === 'checkout.session.completed') {
-      const session = event.data.object;
-      paymentId = session.metadata?.paymentId;
-      invoiceId = session.metadata?.invoiceId;
-    } else if (event.type === 'payment_intent.succeeded') {
-      const paymentIntent = event.data.object;
-      paymentId = paymentIntent.metadata?.paymentId;
-      invoiceId = paymentIntent.metadata?.invoiceId;
-    }
-
-    // Invoices settle through the same webhook but are not Payment rows —
-    // they carry no proposal, so they were never a contract payment. The
-    // metadata key is what tells the two apart.
-    if (invoiceId) {
-      await this.settleInvoice(invoiceId, event);
+    if (INTENT_EVENTS.has(event.type)) {
+      // A payment another module owns goes to its handler. Errors propagate
+      // so the controller answers non-2xx and Stripe retries the delivery.
+      await this.applyIntent(event.data.object as IntentLike);
       return;
     }
 
-    if (paymentId) {
-      const payment = await this.prisma.payment.findUnique({
-        where: { id: paymentId },
-      });
+    // Stripe's hosted checkout page, which phases and invoices used before
+    // the payment window. A session still open at the switch settles here.
+    if (event.type === 'checkout.session.completed') {
+      const session = event.data.object as {
+        payment_intent?: string | { id: string } | null;
+        metadata?: Record<string, string>;
+      };
+      const paymentIntentId =
+        typeof session.payment_intent === 'string'
+          ? session.payment_intent
+          : session.payment_intent?.id;
 
+      // Invoices settle through the same webhook but are not Payment rows —
+      // they carry no proposal, so they were never a contract payment. The
+      // metadata key is what tells the two apart.
+      if (session.metadata?.invoiceId) {
+        await this.invoices.markPaid(session.metadata.invoiceId, paymentIntentId);
+        await this.notifyInvoice(session.metadata.invoiceId, 'paid');
+        return;
+      }
+
+      const paymentId = session.metadata?.paymentId;
+      if (!paymentId) return;
+      const payment = await this.prisma.payment.findUnique({ where: { id: paymentId } });
       if (!payment) {
         this.logger.warn(`Webhook: payment ${paymentId} not found in database`);
         return;
       }
-
-      if (payment.paymentStatus === PaymentStatus.COMPLETED) {
-        this.logger.log(`Webhook: payment ${paymentId} already marked as COMPLETED`);
-        return;
-      }
-
-      await this.prisma.payment.update({
-        where: { id: paymentId },
-        data: {
-          paymentStatus: PaymentStatus.COMPLETED,
-          stripePaymentIntentId: event.data.object.payment_intent || event.data.object.id,
-        },
-      });
-
-      // Notify user
-      await this.notificationService.createNotification({
-        userId: payment.userId,
-        type: 'PAYMENT_CONFIRMED',
-        title: 'Payment Confirmed',
-        message: payment.stageName
-          ? `Your payment of $${payment.amount} for "${payment.stageName}" has been confirmed.`
-          : `Your lump sum payment of $${payment.amount} has been confirmed.`,
-        link: payment.projectRequestId
-          ? clientProjectLink(payment.projectRequestId, 'meetings')
-          : '/user-dashboard',
-        projectRequestId: payment.projectRequestId || undefined,
-      });
-
-      this.logger.log(`Webhook: Payment ${paymentId} marked as COMPLETED successfully`);
+      await this.completePayment(payment, paymentIntentId);
     }
   }
 
+  /** Sends a PaymentIntent to whatever it pays for. */
+  async applyIntent(intent: IntentLike) {
+    const state = intentState(intent);
+    const meta = intent?.metadata ?? {};
+    const handler = meta.kind ? this.intentHandlers.get(meta.kind) : undefined;
+    if (handler) return handler(intent, state);
+    if (meta.invoiceId) return this.applyIntentToInvoice(meta.invoiceId, intent, state);
+    if (meta.paymentId) return this.applyIntentToPayment(meta.paymentId, intent, state);
+    if (meta.type === 'CONSULTATION_FEE') return this.applyIntentToConsultation(intent, state);
+  }
+
   /**
-   * Settles an invoice from a Stripe event and tells the client.
-   *
-   * `markPaid` is idempotent, so a redelivered event is harmless — Stripe
-   * retries, and counting the money twice would move the firm's revenue.
+   * Moves a contract payment along as its PaymentIntent does: from the
+   * webhook, from the client's browser as the payment window closes, and from
+   * the status page's own check. Every change is conditional on the state it
+   * moves from, so arriving twice, or in any order, changes nothing.
    */
-  private async settleInvoice(invoiceId: string, event: any) {
-    const paymentIntentId =
-      event.data.object.payment_intent || event.data.object.id;
+  async applyIntentToPayment(
+    paymentId: string,
+    intent: IntentLike,
+    state: IntentState = intentState(intent),
+  ) {
+    const payment = await this.prisma.payment.findUnique({ where: { id: paymentId } });
+    if (!payment) {
+      this.logger.warn(`PaymentIntent ${intent.id} names unknown payment ${paymentId}`);
+      return;
+    }
+    if (payment.stripePaymentIntentId && payment.stripePaymentIntentId !== intent.id) {
+      this.logger.warn(
+        `Payment ${paymentId} belongs to ${payment.stripePaymentIntentId}, not ${intent.id}`,
+      );
+      return;
+    }
 
-    const invoice = await this.invoices.markPaid(invoiceId, paymentIntentId);
-    this.logger.log(`Webhook: invoice ${invoiceId} marked as PAID`);
+    if (state === 'succeeded') {
+      await this.completePayment(payment, intent.id);
+      return;
+    }
 
-    const full = await this.prisma.invoice.findUnique({
+    const what = payment.stageName ? `"${payment.stageName}"` : 'your lump sum payment';
+    const amount = `$${Number(payment.amount).toLocaleString('en-US', { minimumFractionDigits: 2 })}`;
+    const link = clientProjectLink(payment.projectRequestId, 'meetings');
+
+    if (isClearing(state)) {
+      const { count } = await this.prisma.payment.updateMany({
+        where: { id: paymentId, paymentStatus: PaymentStatus.PENDING },
+        data: { paymentStatus: PaymentStatus.PROCESSING },
+      });
+      if (count) {
+        await this.notificationService.createNotification({
+          userId: payment.userId,
+          type: 'PAYMENT_PROCESSING',
+          title: 'Bank payment on its way',
+          message: `Your bank payment of ${amount} for ${what} is processing. It usually clears within 4 business days.`,
+          link,
+          projectRequestId: payment.projectRequestId,
+        });
+      }
+      return;
+    }
+
+    if (state !== 'failed') return;
+
+    if (payment.paymentStatus === PaymentStatus.PROCESSING) {
+      const { count } = await this.prisma.payment.updateMany({
+        where: { id: paymentId, paymentStatus: PaymentStatus.PROCESSING },
+        data: { paymentStatus: PaymentStatus.FAILED },
+      });
+      if (!count) return;
+      this.logger.warn(`Payment ${paymentId}: bank payment ${intent.id} failed`);
+      await this.notificationService.createNotification({
+        userId: payment.userId,
+        type: 'PAYMENT_FAILED',
+        title: 'Bank payment did not go through',
+        message: `Your bank payment of ${amount} for ${what} did not go through. Please pay it again from your project.`,
+        link,
+        projectRequestId: payment.projectRequestId,
+      });
+      await this.notificationService.createNotificationsForAdminsAndPMs({
+        type: 'PAYMENT_FAILED',
+        title: 'Client bank payment failed',
+        message: `A bank payment of ${amount} for ${payment.stageName ? `"${payment.stageName}"` : 'a lump sum'} was returned by the client's bank. It is payable again.`,
+        projectRequestId: payment.projectRequestId,
+      });
+    } else if (
+      payment.paymentStatus === PaymentStatus.PENDING &&
+      intent.status === 'canceled'
+    ) {
+      // An attempt that was closed unpaid. Nothing to tell anyone.
+      await this.prisma.payment.updateMany({
+        where: { id: paymentId, paymentStatus: PaymentStatus.PENDING },
+        data: { paymentStatus: PaymentStatus.FAILED },
+      });
+    }
+  }
+
+  /** Marks a contract payment received and tells the client. */
+  private async completePayment(payment: Payment, paymentIntentId?: string) {
+    const { count } = await this.prisma.payment.updateMany({
+      where: {
+        id: payment.id,
+        paymentStatus: {
+          in: [PaymentStatus.PENDING, PaymentStatus.PROCESSING, PaymentStatus.FAILED],
+        },
+      },
+      data: {
+        paymentStatus: PaymentStatus.COMPLETED,
+        ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}),
+      },
+    });
+    if (!count) {
+      this.logger.log(`Payment ${payment.id} already settled`);
+      return;
+    }
+
+    await this.notificationService.createNotification({
+      userId: payment.userId,
+      type: 'PAYMENT_CONFIRMED',
+      title: 'Payment Confirmed',
+      message: payment.stageName
+        ? `Your payment of $${Number(payment.amount)} for "${payment.stageName}" has been confirmed.`
+        : `Your lump sum payment of $${Number(payment.amount)} has been confirmed.`,
+      link: payment.projectRequestId
+        ? clientProjectLink(payment.projectRequestId, 'meetings')
+        : '/user-dashboard',
+      projectRequestId: payment.projectRequestId || undefined,
+    });
+
+    this.logger.log(`Payment ${payment.id} marked as COMPLETED`);
+  }
+
+  /** Moves an invoice along as its payment does, and tells the client. */
+  private async applyIntentToInvoice(
+    invoiceId: string,
+    intent: IntentLike,
+    state: IntentState,
+  ) {
+    const change = await this.invoices.applyIntent(invoiceId, intent, state);
+    if (change) await this.notifyInvoice(invoiceId, change);
+  }
+
+  private async notifyInvoice(
+    invoiceId: string,
+    change: 'paid' | 'processing' | 'failed',
+  ) {
+    const invoice = await this.prisma.invoice.findUnique({
       where: { id: invoiceId },
       select: {
         name: true,
@@ -255,23 +487,103 @@ export class PaymentService {
         projectRequest: { select: { userId: true } },
       },
     });
+    if (!invoice) return;
+    this.logger.log(`Invoice ${invoiceId}: ${change}`);
 
-    if (full?.projectRequest?.userId) {
-      await this.notificationService.createNotification({
-        userId: full.projectRequest.userId,
+    const amount = `$${Number(invoice.amount).toLocaleString('en-US', { minimumFractionDigits: 2 })}`;
+    const link = clientProjectLink(invoice.projectRequestId, 'meetings');
+    const message = {
+      paid: {
         type: 'PAYMENT_CONFIRMED',
         title: 'Invoice Paid',
-        message: `Your payment of $${Number(full.amount)} for "${full.name}" has been confirmed.`,
-        link: clientProjectLink(full.projectRequestId, 'meetings'),
-        projectRequestId: full.projectRequestId,
+        message: `Your payment of ${amount} for "${invoice.name}" has been confirmed.`,
+      },
+      processing: {
+        type: 'PAYMENT_PROCESSING',
+        title: 'Bank payment on its way',
+        message: `Your bank payment of ${amount} for "${invoice.name}" is processing. It usually clears within 4 business days.`,
+      },
+      failed: {
+        type: 'PAYMENT_FAILED',
+        title: 'Bank payment did not go through',
+        message: `Your bank payment of ${amount} for "${invoice.name}" did not go through. Please pay the invoice again.`,
+      },
+    }[change];
+
+    if (invoice.projectRequest?.userId) {
+      await this.notificationService.createNotification({
+        userId: invoice.projectRequest.userId,
+        ...message,
+        link,
+        projectRequestId: invoice.projectRequestId,
       });
     }
-
-    return invoice;
+    if (change === 'failed') {
+      await this.notificationService.createNotificationsForAdminsAndPMs({
+        type: 'PAYMENT_FAILED',
+        title: 'Client bank payment failed',
+        message: `A bank payment of ${amount} for invoice "${invoice.name}" was returned by the client's bank. The invoice is unpaid again.`,
+        projectRequestId: invoice.projectRequestId,
+      });
+    }
   }
 
   /**
-   * Confirm a payment manually (after redirect back from Stripe)
+   * A consultation fee paid by bank: the inquiry went ahead while it cleared,
+   * so here it is marked paid — or failed, if the bank returned it.
+   */
+  private async applyIntentToConsultation(intent: IntentLike, state: IntentState) {
+    // The inquiry is created from the client's browser once they have paid,
+    // and reads the payment's state itself at that point. An event that
+    // arrives before then has nothing to update.
+    const request = await this.prisma.projectRequest.findFirst({
+      where: { consultationPaymentId: intent.id },
+      select: {
+        id: true,
+        projectName: true,
+        userId: true,
+        consultationPaymentStatus: true,
+      },
+    });
+    if (!request) return;
+
+    if (state === 'succeeded' && request.consultationPaymentStatus !== 'PAID') {
+      await this.prisma.projectRequest.update({
+        where: { id: request.id },
+        data: { consultationPaymentStatus: 'PAID' },
+      });
+      this.logger.log(`Consultation fee for inquiry ${request.id} cleared`);
+      return;
+    }
+
+    if (state === 'failed' && request.consultationPaymentStatus === 'PROCESSING') {
+      await this.prisma.projectRequest.update({
+        where: { id: request.id },
+        data: { consultationPaymentStatus: 'FAILED' },
+      });
+      this.logger.warn(`Consultation fee for inquiry ${request.id} failed`);
+      if (request.userId) {
+        await this.notificationService.createNotification({
+          userId: request.userId,
+          type: 'PAYMENT_FAILED',
+          title: 'Consultation fee did not go through',
+          message: `Your bank payment of the consultation fee for "${request.projectName}" did not go through. We will be in touch about paying it another way.`,
+          link: '/user-dashboard',
+          projectRequestId: request.id,
+        });
+      }
+      await this.notificationService.createNotificationsForAdminsAndPMs({
+        type: 'PAYMENT_FAILED',
+        title: 'Consultation fee failed',
+        message: `The bank payment of the consultation fee for "${request.projectName}" was returned by the client's bank.`,
+        projectRequestId: request.id,
+      });
+    }
+  }
+
+  /**
+   * Confirm a payment the client has just made, by asking Stripe — the
+   * webhook may be slow, and never arrives on a machine Stripe cannot reach.
    */
   async confirmPayment(paymentId: string, userId: string) {
     const payment = await this.prisma.payment.findUnique({
@@ -281,7 +593,23 @@ export class PaymentService {
     if (!payment) throw new NotFoundException('Payment not found');
     if (payment.userId !== userId) throw new BadRequestException('Unauthorized');
 
-    // If still pending, try to verify with Stripe
+    // Paid in the payment window.
+    const unsettled =
+      payment.paymentStatus === PaymentStatus.PENDING ||
+      payment.paymentStatus === PaymentStatus.PROCESSING;
+    if (unsettled && payment.stripePaymentIntentId && !payment.stripeSessionId) {
+      try {
+        const intent = await this.stripeService.retrievePaymentIntent(
+          payment.stripePaymentIntentId,
+        );
+        await this.applyIntentToPayment(payment.id, intent);
+      } catch (err) {
+        this.logger.error('Failed to verify payment with Stripe', err);
+      }
+      return this.prisma.payment.findUnique({ where: { id: paymentId } });
+    }
+
+    // Paid on Stripe's hosted checkout page.
     if (payment.paymentStatus === 'PENDING' && payment.stripeSessionId) {
       try {
         const session = await this.stripeService.retrieveSession(payment.stripeSessionId);
@@ -315,15 +643,114 @@ export class PaymentService {
   private sumOfServices(
     services: { amount: unknown }[],
     storedTotal: unknown,
+    discount: unknown = 0,
   ): number {
     if (!services?.length) return Number(storedTotal || 0);
-    return services.reduce((sum, s) => sum + Number(s.amount || 0), 0);
+    return this.discountedServiceAmounts(services, discount).reduce(
+      (sum, a) => sum + a,
+      0,
+    );
+  }
+
+  /**
+   * Each service line's fee after the contract's promotional discount,
+   * spread in proportion to the line's share of the fee and rounded to the
+   * cent, with the last line absorbing the rounding so the lines add up to
+   * exactly the discounted fee. With no discount the lines are unchanged.
+   */
+  discountedServiceAmounts(
+    services: { amount: unknown }[],
+    discount: unknown,
+  ): number[] {
+    const cents = services.map((s) => Math.round(Number(s.amount || 0) * 100));
+    const total = cents.reduce((a, b) => a + b, 0);
+    const off = Math.min(Math.round(Number(discount || 0) * 100), total);
+    if (!(off > 0) || !(total > 0)) return cents.map((c) => c / 100);
+
+    let remaining = off;
+    return cents.map((c, i) => {
+      const share =
+        i === cents.length - 1 ? remaining : Math.round((off * c) / total);
+      const taken = Math.min(share, c, remaining);
+      remaining -= taken;
+      return (c - taken) / 100;
+    });
+  }
+
+  /**
+   * The amount a checkout must charge: the whole contract for a lump sum,
+   * else the one phase (base contract: the stage at that position; amendment:
+   * the service line itself, which is how its installments are keyed).
+   */
+  private async expectedChargeAmount(
+    proposalId: string,
+    paymentType: PaymentType,
+    stageId: string | null,
+  ): Promise<number> {
+    const proposal = await this.prisma.proposal.findUnique({
+      where: { id: proposalId },
+      select: {
+        projectRequestId: true,
+        proposalType: true,
+        totalAmount: true,
+        promotionDiscount: true,
+        services: { select: { id: true, amount: true }, orderBy: { order: 'asc' } },
+      },
+    });
+    if (!proposal) throw new NotFoundException('Proposal not found');
+
+    const amounts = this.discountedServiceAmounts(
+      proposal.services,
+      proposal.promotionDiscount,
+    );
+    let amount: number;
+    if (paymentType === PaymentType.LUMP_SUM || !stageId) {
+      amount = this.sumOfServices(
+        proposal.services,
+        proposal.totalAmount,
+        proposal.promotionDiscount,
+      );
+    } else if (proposal.proposalType === ProposalType.AMENDMENT) {
+      const idx = proposal.services.findIndex((s) => s.id === stageId);
+      if (idx < 0) throw new BadRequestException('Unknown amendment phase.');
+      amount = amounts[idx];
+    } else {
+      const stages = await this.prisma.projectStage.findMany({
+        where: { projectRequestId: proposal.projectRequestId },
+        orderBy: { order: 'asc' },
+        select: { id: true },
+      });
+      const idx = stages.findIndex((st) => st.id === stageId);
+      if (idx < 0) throw new BadRequestException('Unknown phase.');
+      amount = amounts[idx] ?? 0;
+    }
+
+    amount = Math.round(amount * 100) / 100;
+    if (!(amount > 0)) {
+      throw new BadRequestException('There is nothing to pay for this item.');
+    }
+    return amount;
   }
 
   /**
    * Get payment status for all stages of a project
    */
-  async getPaymentStatus(projectRequestId: string, userId: string) {
+  async getPaymentStatus(
+    projectRequestId: string,
+    user: Pick<User, 'id' | 'role'>,
+  ) {
+    // The project's own client, or staff. This used to answer any signed-in
+    // account that knew a project's id — amounts, what was paid, and
+    // whether the consultation fee had cleared.
+    const owner = await this.prisma.projectRequest.findUnique({
+      where: { id: projectRequestId },
+      select: { userId: true },
+    });
+    if (!owner) throw new NotFoundException('Project not found');
+    if (owner.userId !== user.id && !PAYMENT_STATUS_STAFF.has(user.role)) {
+      throw new ForbiddenException('Not authorized to view payments for this project');
+    }
+
     // Fetch ALL payments (including PENDING) to diagnose sync issues
     let payments = await this.prisma.payment.findMany({
       where: {
@@ -358,8 +785,35 @@ export class PaymentService {
       }
     }
 
+    // The same for payments made in the payment window: anything still
+    // clearing, and attempts from the last day that may have gone through
+    // without the webhook saying so yet.
+    const dayAgo = Date.now() - 86_400_000;
+    const unsettled = payments.filter(
+      (p) =>
+        p.stripePaymentIntentId &&
+        !p.stripeSessionId &&
+        (p.paymentStatus === PaymentStatus.PROCESSING ||
+          (p.paymentStatus === PaymentStatus.PENDING && p.createdAt.getTime() > dayAgo)),
+    );
+    for (const p of unsettled) {
+      try {
+        const intent = await this.stripeService.retrievePaymentIntent(p.stripePaymentIntentId!);
+        await this.applyIntentToPayment(p.id, intent);
+      } catch {
+        // Stripe unreachable: the webhook remains free to settle it.
+      }
+    }
+    if (unsettled.length) {
+      payments = await this.prisma.payment.findMany({ where: { projectRequestId } });
+    }
+
     // Now filter for COMPLETED ones for calculations, but keep raw list for debugging
     const completedPayments = payments.filter(p => p.paymentStatus === 'COMPLETED');
+    // Bank payments on their way: not paid yet, but not payable again either.
+    const processingPayments = payments.filter(
+      (p) => p.paymentStatus === PaymentStatus.PROCESSING,
+    );
 
     // Get the proposal to check payment type.
     // Only an ACCEPTED base proposal creates a payment obligation — a DRAFT that
@@ -377,6 +831,7 @@ export class PaymentService {
         paymentMethod: true,
         paymentType: true,
         totalAmount: true,
+        promotionDiscount: true,
         services: {
           select: { id: true, name: true, amount: true, order: true },
           orderBy: { order: 'asc' },
@@ -389,7 +844,7 @@ export class PaymentService {
 
     const project = await this.prisma.projectRequest.findUnique({
       where: { id: projectRequestId },
-      select: { consultationPaymentId: true },
+      select: { consultationPaymentId: true, consultationPaymentStatus: true },
     });
 
     // Get stages
@@ -421,12 +876,26 @@ export class PaymentService {
         .filter(p => p.paymentType === 'INSTALLMENT' && p.stageId)
         .map(p => p.stageId),
     );
+    const baseProcessing = processingPayments.filter(
+      (p) => !p.proposalId || p.proposalId === proposal?.id,
+    );
+    const isLumpSumProcessing = baseProcessing.some((p) => p.paymentType === 'LUMP_SUM');
+    const processingStageIds = new Set(
+      baseProcessing
+        .filter((p) => p.paymentType === 'INSTALLMENT' && p.stageId)
+        .map((p) => p.stageId),
+    );
+
+    // Phase prices after any promotional discount — the same figures the Pay
+    // buttons are charged at (see expectedChargeAmount).
+    const phaseAmounts = proposal
+      ? this.discountedServiceAmounts(proposal.services, proposal.promotionDiscount)
+      : [];
 
     // Build payment status per stage
     const stagePaymentStatus = stages.map((stage, idx) => {
       // Find corresponding service for pricing
-      const service = proposal?.services?.[idx];
-      const amount = service ? Number(service.amount) : 0;
+      const amount = phaseAmounts[idx] ?? 0;
 
       // Deliverables need both halves: the phase has to be finished AND paid
       // for. Payment alone would expose folders for unfinished phases;
@@ -439,14 +908,17 @@ export class PaymentService {
           stageName: stage.name,
           amount,
           paid: isLumpSumPaid,
+          processing: !isLumpSumPaid && isLumpSumProcessing,
           completed: stageCompleted,
-          canPay: !isLumpSumPaid, // only show pay for lump sum at top level
+          // only show pay for lump sum at top level
+          canPay: !isLumpSumPaid && !isLumpSumProcessing,
           canViewFiles: isLumpSumPaid && stageCompleted,
         };
       }
 
       // Installment logic
       const isPaid = paidStageIds.has(stage.id);
+      const isProcessing = !isPaid && processingStageIds.has(stage.id);
       // Can pay if: previous stage is completed or it's the first stage
       const previousCompleted = idx === 0 || stages[idx - 1]?.status === 'COMPLETED';
 
@@ -455,8 +927,9 @@ export class PaymentService {
         stageName: stage.name,
         amount,
         paid: isPaid,
+        processing: isProcessing,
         completed: stageCompleted,
-        canPay: !isPaid && previousCompleted,
+        canPay: !isPaid && !isProcessing && previousCompleted,
         canViewFiles: isPaid && stageCompleted,
       };
     });
@@ -517,6 +990,12 @@ export class PaymentService {
       const paidStageIdsForAmendment = new Set(
         paymentsForAmendment.map((p) => p.stageId).filter(Boolean),
       );
+      const processingForAmendment = processingPayments.filter(
+        (p) => p.proposalId === ap.id,
+      );
+      const processingIdsForAmendment = new Set(
+        processingForAmendment.map((p) => p.stageId).filter(Boolean),
+      );
 
       // Lump sum: one payment clears it. By-phase: each service is billed as
       // its own installment, mirroring how the base proposal works.
@@ -527,6 +1006,9 @@ export class PaymentService {
         paid: amendmentIsLumpSum
           ? paymentsForAmendment.length > 0
           : paidStageIdsForAmendment.has(s.id),
+        processing: amendmentIsLumpSum
+          ? processingForAmendment.length > 0
+          : processingIdsForAmendment.has(s.id),
       }));
 
       const isPaid = amendmentIsLumpSum
@@ -534,6 +1016,8 @@ export class PaymentService {
         : servicePayments.length > 0 && servicePayments.every((s) => s.paid);
 
       const awaitingSignature = ap.status !== ProposalStatus.ACCEPTED;
+      const lumpSumProcessing =
+        amendmentIsLumpSum && !isPaid && processingForAmendment.length > 0;
 
       return {
         proposalId: ap.id,
@@ -542,10 +1026,11 @@ export class PaymentService {
         projectName: ap.projectName,
         amount: amountDue,
         paid: isPaid,
+        processing: lumpSumProcessing,
         status: ap.status,
         // The client must sign the amendment contract before it becomes payable.
         awaitingSignature,
-        canPay: !awaitingSignature && !isPaid,
+        canPay: !awaitingSignature && !isPaid && !lumpSumProcessing,
         paymentMethod: amendmentIsLumpSum ? 'LUMP_SUM' : 'INSTALLMENT',
         services: servicePayments,
       };
@@ -556,7 +1041,14 @@ export class PaymentService {
       // Same basis as the amendments above: what the Pay buttons will actually
       // charge, so the contract header and its phases reconcile.
       totalAmount: proposal
-        ? this.sumOfServices(proposal.services, proposal.totalAmount)
+        ? this.sumOfServices(
+            proposal.services,
+            proposal.totalAmount,
+            proposal.promotionDiscount,
+          )
+        : 0,
+      promotionDiscount: proposal?.promotionDiscount
+        ? Number(proposal.promotionDiscount)
         : 0,
       // Paired with totalAmount above, which is the base contract only.
       totalPaid: baseProposalPayments.reduce((sum, p) => sum + Number(p.amount), 0),
@@ -565,7 +1057,13 @@ export class PaymentService {
         0,
       ),
       lumpSumPaid: isLumpSumPaid,
-      consultationPaid: !!project?.consultationPaymentId,
+      lumpSumProcessing: !isLumpSumPaid && isLumpSumProcessing,
+      consultationPaid:
+        !!project?.consultationPaymentId &&
+        project.consultationPaymentStatus === 'PAID',
+      consultationProcessing:
+        !!project?.consultationPaymentId &&
+        project.consultationPaymentStatus === 'PROCESSING',
       stages: stagePaymentStatus,
       proposal: proposal ? {
         id: proposal.id,
@@ -635,14 +1133,21 @@ export class PaymentService {
   }
 
   /**
-   * Verify that a consultation fee PaymentIntent is valid and succeeded
+   * Verify that a consultation fee PaymentIntent is valid and paid — or, for
+   * a bank payment, on its way. Returns which, for the inquiry to record:
+   * the inquiry goes ahead while a bank payment clears, but only a PAID fee
+   * counts as revenue.
    */
-  async verifyConsultationPayment(paymentIntentId: string, userId: string) {
+  async verifyConsultationPayment(
+    paymentIntentId: string,
+    userId: string,
+  ): Promise<'PAID' | 'PROCESSING'> {
     try {
       const intent = await this.stripeService.retrievePaymentIntent(paymentIntentId);
+      const state = intentState(intent);
 
-      if (intent.status !== 'succeeded') {
-        throw new BadRequestException('Payment has not succeeded yet');
+      if (state !== 'succeeded' && !isClearing(state)) {
+        throw new BadRequestException('Payment has not gone through yet');
       }
 
       const expectedFeeUsd = await this.getConsultationFeeUsd();
@@ -654,7 +1159,7 @@ export class PaymentService {
         throw new BadRequestException('Payment was made by a different user');
       }
 
-      return true;
+      return state === 'succeeded' ? 'PAID' : 'PROCESSING';
     } catch (err) {
       if (err instanceof BadRequestException) throw err;
       this.logger.error(`Failed to verify payment intent ${paymentIntentId}`, err);
@@ -695,10 +1200,10 @@ export class PaymentService {
   async verifyConsultationPaymentAnonymous(
     paymentIntentId: string,
     email: string,
-  ) {
+  ): Promise<'PAID' | 'PROCESSING'> {
     const normalizedEmail = (email || '').toLowerCase().trim();
 
-    let intent: any;
+    let intent: Awaited<ReturnType<StripeService['retrievePaymentIntent']>>;
     try {
       intent = await this.stripeService.retrievePaymentIntent(paymentIntentId);
     } catch (err) {
@@ -706,8 +1211,9 @@ export class PaymentService {
       throw new BadRequestException('Invalid payment intent');
     }
 
-    if (intent.status !== 'succeeded') {
-      throw new BadRequestException('Payment has not succeeded yet');
+    const state = intentState(intent);
+    if (state !== 'succeeded' && !isClearing(state)) {
+      throw new BadRequestException('Payment has not gone through yet');
     }
 
     const expectedFeeUsd = await this.getConsultationFeeUsd();
@@ -739,7 +1245,7 @@ export class PaymentService {
       );
     }
 
-    return true;
+    return state === 'succeeded' ? 'PAID' : 'PROCESSING';
   }
 
   /**
@@ -761,7 +1267,8 @@ export class PaymentService {
   }
 
   /**
-   * Refund a consultation fee to the card. Returns the Stripe refund id so the
+   * Refund a consultation fee to the card or bank account it came from.
+   * Returns the Stripe refund id so the
    * caller can record it against the ConsultationRefund row.
    */
   async refundConsultationPayment(paymentIntentId: string) {

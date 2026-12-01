@@ -3,6 +3,8 @@ import { Injectable, Logger, BadRequestException } from '@nestjs/common';
 import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
 import { ConfigService } from '@nestjs/config';
 import { Readable } from 'stream';
+import { randomUUID } from 'crypto';
+import { extname } from 'path';
 import { FileOptimizerService } from 'src/utils/optimizer/file-optimizer.service';
 
 interface CloudinaryUploadResult {
@@ -150,6 +152,61 @@ export class CloudinaryStrategy {
 
       throw new Error(`Upload failed: ${(error as Error).message}`);
     }
+  }
+
+  /**
+   * Store a private file exactly as uploaded: no optimisation, no format
+   * change, and no public URL.
+   *
+   * `upload()` above re-encodes images and asks for automatic formats, which
+   * turns a PDF into a picture of its first page — and this account refuses
+   * public delivery of PDFs anyway. Documents that must stay whole and
+   * private (receipts) come through here instead: PDFs as raw files, images
+   * untouched, both as authenticated assets read back through
+   * `privateDownloadUrl()`.
+   */
+  async uploadOriginal(
+    file: Express.Multer.File,
+    folder: string,
+  ): Promise<CloudinaryUploadResult> {
+    if (!file?.buffer) throw new BadRequestException('Invalid file: no buffer found');
+    const resourceType = file.mimetype.startsWith('image/') ? 'image' : 'raw';
+    // A raw file is served with the type its public ID's extension implies;
+    // without one a PDF downloads as a nameless binary instead of opening.
+    const ext = extname(file.originalname || '').toLowerCase();
+    const rawId =
+      resourceType === 'raw'
+        ? `${randomUUID()}${/^\.[a-z0-9]{1,8}$/.test(ext) ? ext : file.mimetype === 'application/pdf' ? '.pdf' : ''}`
+        : undefined;
+    return new Promise((resolve, reject) => {
+      const uploadStream = cloudinary.uploader.upload_stream(
+        {
+          folder,
+          resource_type: resourceType,
+          type: 'authenticated',
+          ...(rawId ? { public_id: rawId } : {}),
+        },
+        (error: { message?: string } | undefined, result?: UploadApiResponse) => {
+          if (error || !result) {
+            this.logger.error(`Cloudinary upload failed: ${error?.message ?? 'no result'}`);
+            return reject(new Error(`Cloudinary upload error: ${error?.message ?? 'no result'}`));
+          }
+          resolve({
+            url: result.secure_url,
+            publicId: result.public_id,
+            originalFilename: file.originalname,
+            size: result.bytes,
+            format: result.format,
+            width: result.width,
+            height: result.height,
+            resourceType: result.resource_type,
+          });
+        },
+      );
+      const stream = Readable.from(file.buffer);
+      stream.on('error', (e) => reject(new Error(`Stream error: ${e.message}`)));
+      stream.pipe(uploadStream);
+    });
   }
 
   /**
@@ -424,6 +481,22 @@ export class CloudinaryStrategy {
   }
 
   /** The poster frame Cloudinary renders for an uploaded video. */
+  /**
+   * One frame of an uploaded video as a large JPEG, for the home page hero.
+   * Cloudinary renders it on request from the second given.
+   */
+  videoFrameUrl(publicId: string, seconds: number): string {
+    return cloudinary.url(publicId, {
+      resource_type: 'video',
+      format: 'jpg',
+      secure: true,
+      transformation: [
+        { start_offset: seconds.toFixed(2) },
+        { width: 2400, crop: 'limit', quality: 'auto' },
+      ],
+    });
+  }
+
   videoPosterUrl(publicId: string): string {
     return cloudinary.url(publicId, {
       resource_type: 'video',

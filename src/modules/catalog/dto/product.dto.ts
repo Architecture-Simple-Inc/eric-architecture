@@ -77,6 +77,11 @@ export class CreateProductDto {
   @Min(0)
   unitCost?: number;
 
+  /** The Shop expense that bought the stock. Physical items only. */
+  @IsOptional()
+  @IsUUID()
+  shopExpenseId?: string | null;
+
   // No status: a new product is always a draft, because its images and files
   // are uploaded after it exists. Publishing is an update once they are in.
 
@@ -139,6 +144,11 @@ export class UpdateProductDto {
   @Min(0)
   unitCost?: number;
 
+  /** The Shop expense that bought the stock; null unlinks it. */
+  @IsOptional()
+  @IsUUID()
+  shopExpenseId?: string | null;
+
   @IsOptional()
   @IsEnum(ProductStatus)
   status?: ProductStatus;
@@ -187,6 +197,13 @@ export class RecordProductFileDto {
   @MinLength(1)
   @MaxLength(255)
   fileName!: string;
+}
+
+export class PlanLicenseDto {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(60000)
+  text!: string;
 }
 
 export class ReorderIdsDto {

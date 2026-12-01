@@ -8,6 +8,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   Query,
   UploadedFiles,
   UseInterceptors,
@@ -18,6 +19,7 @@ import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import { ProductsService } from './products.service';
 import {
   CreateProductDto,
+  PlanLicenseDto,
   ProductQueryDto,
   RecordProductFileDto,
   ReorderIdsDto,
@@ -45,6 +47,31 @@ export class ProductsController {
   @CatalogViewer()
   async listAdmin(@Query() query: ProductQueryDto) {
     return { success: true, data: await this.products.listAdmin(query) };
+  }
+
+  /** The plan agreement new plans start from. */
+  @Get('admin/plan-license')
+  @CatalogViewer()
+  async planLicense() {
+    return { success: true, data: await this.products.planLicenseDefault() };
+  }
+
+  /** Saves an edited agreement as the default for plans from now on. */
+  @Put('admin/plan-license')
+  @CatalogManager()
+  async savePlanLicense(@Body() dto: PlanLicenseDto) {
+    return {
+      success: true,
+      message: 'Saved. New plans will start with this agreement.',
+      data: await this.products.savePlanLicenseDefault(dto.text),
+    };
+  }
+
+  /** Shop expenses a product's stock can be linked to. */
+  @Get('admin/stock-expenses')
+  @CatalogManager()
+  async stockExpenses() {
+    return { success: true, data: await this.products.stockExpenseOptions() };
   }
 
   @Get('admin/:id')

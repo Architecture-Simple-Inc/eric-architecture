@@ -18,6 +18,8 @@ import { StripeService } from '../payment/stripe.service';
 import { ShopCheckoutService } from './shop-checkout.service';
 import { ShopEmailsService } from './shop-emails.service';
 import { formatOrderNumber, toCents, tokenMatches } from './shop.util';
+import { PROMOTION_HOLD_MINUTES } from '../promotions/shop-promotions.service';
+import { intentState, isClearing } from '../payment/payment-intent-state';
 
 /** Physical items may be returned this many days after they ship. */
 const RETURN_WINDOW_DAYS = 30;
@@ -82,6 +84,14 @@ export class ShopOrdersService {
     return this.present(await this.findWithToken(orderId, token));
   }
 
+  /** The PDF receipt, for whoever holds the order's link. Paid orders only. */
+  async receiptPdf(orderId: string, token: string) {
+    await this.findWithToken(orderId, token);
+    const pdf = await this.emails.receiptPdf(orderId);
+    if (!pdf) throw new NotFoundException('A receipt is available once the order is paid.');
+    return pdf;
+  }
+
   /**
    * Called by the confirmation page right after payment. The webhook normally
    * gets there first; this covers a webhook that is slow or not configured
@@ -89,14 +99,20 @@ export class ShopOrdersService {
    */
   async confirm(orderId: string, token: string) {
     const order = await this.findWithToken(orderId, token);
-    if (
-      (order.status === ShopOrderStatus.PENDING_PAYMENT ||
-        order.status === ShopOrderStatus.CANCELED) &&
-      order.stripePaymentIntentId
-    ) {
+    const awaiting: ShopOrderStatus[] = [
+      ShopOrderStatus.PENDING_PAYMENT,
+      ShopOrderStatus.PAYMENT_PROCESSING,
+      ShopOrderStatus.CANCELED,
+    ];
+    if (awaiting.includes(order.status) && order.stripePaymentIntentId) {
       const intent = await this.stripe.retrievePaymentIntent(order.stripePaymentIntentId);
-      if (intent?.status === 'succeeded') {
+      const state = intentState(intent);
+      if (state === 'succeeded') {
         await this.checkout.markPaid(order.id, intent);
+      } else if (isClearing(state)) {
+        await this.checkout.markProcessing(order.id, intent);
+      } else if (state === 'failed') {
+        await this.checkout.markPaymentFailed(order.id, intent);
       }
     }
     return this.view(orderId, token);
@@ -286,6 +302,45 @@ export class ShopOrdersService {
     if (stale.length) this.logger.log(`Cancelled ${stale.length} abandoned shop checkout(s)`);
   }
 
+  /**
+   * Release promotional units held by checkouts nobody paid for. An unpaid
+   * order holds its promotional units, so it is cancelled after
+   * PROMOTION_HOLD_MINUTES rather than the usual day — but only once its
+   * PaymentIntent is confirmed cancelled, so a buyer paying at that moment
+   * keeps the units they are paying for.
+   */
+  @Cron(CronExpression.EVERY_5_MINUTES)
+  async releasePromotionHolds() {
+    const cutoff = new Date(Date.now() - PROMOTION_HOLD_MINUTES * 60_000);
+    const stale = await this.prisma.shopOrder.findMany({
+      where: {
+        status: ShopOrderStatus.PENDING_PAYMENT,
+        createdAt: { lt: cutoff },
+        items: { some: { promotionId: { not: null } } },
+      },
+      select: { id: true, stripePaymentIntentId: true },
+      take: 100,
+    });
+    let released = 0;
+    for (const o of stale) {
+      if (o.stripePaymentIntentId) {
+        await this.stripe.cancelPaymentIntent(o.stripePaymentIntentId);
+        const status = await this.stripe.getPaymentIntentStatus(o.stripePaymentIntentId);
+        // Paid or paying after all (the webhook will complete it), or Stripe
+        // could not be reached (try again next run).
+        if (status !== 'canceled') continue;
+      }
+      const { count } = await this.prisma.shopOrder.updateMany({
+        where: { id: o.id, status: ShopOrderStatus.PENDING_PAYMENT },
+        data: { status: ShopOrderStatus.CANCELED, canceledAt: new Date() },
+      });
+      released += count;
+    }
+    if (released) {
+      this.logger.log(`Released promotional units from ${released} unpaid checkout(s)`);
+    }
+  }
+
   // ───────────────────────────────────────────── Shape for the customer
 
   /** What the customer sees. No cost, fee, Stripe or storage identifiers. */
@@ -304,6 +359,7 @@ export class ShopOrdersService {
       subtotal: Number(order.subtotal),
       discount: Number(order.discountTotal),
       discountCode: order.discountCodeText,
+      promotionDiscount: Number(order.promotionDiscountTotal),
       shipping: Number(order.shippingTotal),
       tax: Number(order.taxTotal),
       total: Number(order.grandTotal),
@@ -324,6 +380,16 @@ export class ShopOrdersService {
         unitPrice: Number(i.unitPrice),
         quantity: i.quantity,
         lineTotal: Number(i.lineSubtotal),
+        // Bought at a Shop promotion's price: kept as it was at purchase.
+        promotion: i.promotionId || i.promotionCode
+          ? {
+              code: i.promotionCode,
+              regularUnitPrice:
+                i.regularUnitPrice === null ? null : Number(i.regularUnitPrice),
+              discount: Number(i.promotionDiscount),
+              termsText: i.promotionTermsText,
+            }
+          : null,
         slug: i.product && !i.product.deletedAt ? i.product.slug : null,
         imageUrl: i.product?.images[0]?.url ?? null,
         licenseText: i.licenseText,

@@ -9,7 +9,6 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { InvoiceService } from './invoice.service';
 import { JwtAuthGuard } from 'src/common/guards/auth.guard';
 import { RolesGuard } from 'src/common/guards/roles.guard';
@@ -21,19 +20,7 @@ import { CancelInvoiceDto, CreateInvoiceDto } from './dto/invoice.dto';
 @Controller('projects/:projectId/invoices')
 @UseGuards(JwtAuthGuard)
 export class InvoiceController {
-  private readonly frontendUrl: string;
-
-  constructor(
-    private readonly invoiceService: InvoiceService,
-    private readonly config: ConfigService,
-  ) {
-    // First origin only — FRONTEND_URL may list several.
-    this.frontendUrl = (
-      this.config.get<string>('FRONTEND_URL') || 'http://localhost:5173'
-    )
-      .split(',')[0]
-      .trim();
-  }
+  constructor(private readonly invoiceService: InvoiceService) {}
 
   @Post()
   @UseGuards(RolesGuard)
@@ -68,37 +55,36 @@ export class InvoiceController {
   }
 
   /**
-   * Opens Stripe checkout for an invoice.
+   * Starts paying an invoice in the site's payment window (card or bank).
    *
    * No @Roles: this is the client's own bill to settle. The service checks
    * that the caller either owns the project or is staff acting for them.
    */
-  @Post(':invoiceId/checkout')
+  @Post(':invoiceId/intent')
   @HttpCode(HttpStatus.CREATED)
-  async checkout(
+  async createIntent(
     @Param('projectId') projectId: string,
     @Param('invoiceId') invoiceId: string,
     @CurrentUser() user: client.User,
   ) {
-    const session = await this.invoiceService.createCheckoutSession(
+    const intent = await this.invoiceService.createPaymentIntent(
       projectId,
       invoiceId,
       user,
-      this.frontendUrl,
     );
-    return { success: true, data: session };
+    return { success: true, data: intent };
   }
 
   /**
    * Settles an invoice the client has just paid, by checking with Stripe.
    *
-   * The client lands back here from the checkout page; this is what makes the
-   * bill read Paid without waiting on a webhook that may be slow, or — on a
-   * developer's machine, which Stripe cannot call — never arrive. Safe to call
-   * at any time and from either side: it only ever asks Stripe, and settling
-   * is idempotent.
+   * Called as soon as the payment window finishes; this is what makes the
+   * bill read Paid (or Processing, for a bank payment) without waiting on a
+   * webhook that may be slow, or — on a developer's machine, which Stripe
+   * cannot call — never arrive. Safe to call at any time and from either
+   * side: it only ever asks Stripe, and settling is idempotent.
    *
-   * No @Roles, for the same reason as checkout above: it is the client's own
+   * No @Roles, for the same reason as paying above: it is the client's own
    * bill, and the service checks they own the project.
    */
   @Post(':invoiceId/confirm')

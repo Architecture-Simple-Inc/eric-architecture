@@ -3,10 +3,12 @@ import {
   IsEnum,
   IsIn,
   IsInt,
+  IsNumber,
   IsOptional,
   IsString,
   IsUrl,
   MaxLength,
+  Min,
   MinLength,
   ValidateIf,
 } from 'class-validator';
@@ -15,6 +17,22 @@ import {
   StudioVideoSource,
   StudioVideoStatus,
 } from '@prisma/client';
+
+/**
+ * Puts a video on the home page. An uploaded video gives the second to take
+ * the frame from; a linked one names one of the pictures it offers.
+ */
+export class FeatureStudioVideoDto {
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 3 })
+  @Min(0)
+  frameTime?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  frameUrl?: string;
+}
 
 export class CreateStudioVideoDto {
   @IsString()

@@ -10,8 +10,11 @@ import {
   Post,
   Query,
   Req,
+  Res,
+  StreamableFile,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import * as client from '@prisma/client';
 import { JwtAuthGuard } from 'src/common/guards/auth.guard';
 import { JwtOptionalAuthGuard } from 'src/common/guards/optional-auth.guard';
@@ -66,6 +69,22 @@ export class ShopController {
     @Query() q: OrderTokenQueryDto,
   ) {
     return { success: true, data: await this.orders.view(id, q.token) };
+  }
+
+  /** The PDF receipt (also attached to the confirmation email). */
+  @Get('orders/:id/receipt')
+  async receipt(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() q: OrderTokenQueryDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const pdf = await this.orders.receiptPdf(id, q.token);
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${pdf.filename}"`,
+      'Cache-Control': 'private, no-store',
+    });
+    return new StreamableFile(pdf.content);
   }
 
   @Post('orders/:id/confirm')

@@ -3,9 +3,10 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  HttpException,
   Logger,
 } from '@nestjs/common';
-import { UserRole, RequestStatus } from '@prisma/client';
+import { UserRole, RequestStatus, Prisma } from '@prisma/client';
 import { RequestStatus as StatusEnum } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CreateProjectRequestDto } from '../dto/project-request.dto';
@@ -16,6 +17,7 @@ import { Express } from 'express';
 import { PaymentService } from '../../payment/payment.service';
 import { staffProjectLink } from 'src/common/notification-links';
 import { MailerService } from 'src/utils/email/email.service';
+import { PromotionSubmissionsService } from 'src/modules/promotions/promotion-submissions.service';
 
 /**
  * The meeting address columns for a create, derived from the submitted DTO.
@@ -75,7 +77,36 @@ export class ProjectRequestService {
     private notificationService: NotificationService,
     private paymentService: PaymentService,
     private mailer: MailerService,
+    private promotionSubmissions: PromotionSubmissionsService,
   ) {}
+
+  /**
+   * Create the request and, when it came in through a promotion, record the
+   * claim — in one transaction, holding the promotion's row lock, so a
+   * promotion that closes at that instant cannot let one more submission in.
+   */
+  private async createWithPromotion(
+    dto: CreateProjectRequestDto,
+    data: Prisma.ProjectRequestUncheckedCreateInput,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      const claim = await this.promotionSubmissions.resolveClaim(tx, dto);
+      return tx.projectRequest.create({
+        data: { ...data, ...(claim ?? {}) },
+        include: {
+          user: { select: { id: true, name: true, email: true } },
+          promotion: { select: { code: true, name: true } },
+        },
+      });
+    });
+  }
+
+  /** " under the Founding 20 promotion" for notifications, or "". */
+  private promotionNote(request: { promotion?: { name: string } | null }) {
+    return request.promotion
+      ? ` under the ${request.promotion.name} promotion`
+      : '';
+  }
 
   /**
    * Tells the studio mailbox a new inquiry has arrived.
@@ -152,7 +183,10 @@ export class ProjectRequestService {
         throw new BadRequestException('Consultation fee payment is required');
       }
 
-      await this.paymentService.verifyConsultationPayment(dto.paymentIntentId, userId);
+      // PROCESSING for a bank payment still clearing: the inquiry goes
+      // ahead, and the webhook marks the fee PAID (or FAILED) once it settles.
+      const consultationPaymentStatus =
+        await this.paymentService.verifyConsultationPayment(dto.paymentIntentId, userId);
       
       const projectData = dto.projectLocationSameAsClient
         ? {
@@ -172,8 +206,7 @@ export class ProjectRequestService {
             projectZipCode: dto.projectZipCode?.trim(),
           };
 
-      const request = await this.prisma.projectRequest.create({
-        data: {
+      const request = await this.createWithPromotion(dto, {
           clientFirstName: dto.clientFirstName.trim(),
           clientMiddleName: dto.clientMiddleName?.trim(),
           clientLastName: dto.clientLastName.trim(),
@@ -209,14 +242,11 @@ export class ProjectRequestService {
           ...buildMeetingAddress(dto),
           additionalNotes: dto.additionalNotes?.trim(),
           consultationPaymentId: dto.paymentIntentId,
+          consultationPaymentStatus,
           userId: userId || null,
           status: StatusEnum.PENDING,
           isApproved: false, // Requires approval from PM/Admin
-        },
-        include: {
-          user: { select: { id: true, name: true, email: true } },
-        },
-      });
+        });
 
       this.logger.log(
         `Project request created: ${request.id} by ${userId || 'anonymous'}`,
@@ -227,7 +257,7 @@ export class ProjectRequestService {
         await this.notificationService.createNotificationsForAdminsAndPMs({
           type: 'NEW_PROJECT_REQUEST',
           title: 'New Project Request',
-          message: `${dto.clientFirstName} ${dto.clientLastName} has requested a new project: ${dto.projectName}`,
+          message: `${dto.clientFirstName} ${dto.clientLastName} has requested a new project: ${dto.projectName}${this.promotionNote(request)}`,
           projectRequestId: request.id,
         });
       } catch (notifError) {
@@ -238,6 +268,9 @@ export class ProjectRequestService {
 
       return request;
     } catch (error) {
+      // Our own refusals (unpaid fee, a closed promotion…) carry a message the
+      // client should see; only unexpected failures become the generic one.
+      if (error instanceof HttpException) throw error;
       const err = error as Error;
       this.logger.error('Create project request failed', err.stack);
       throw new BadRequestException('Failed to create project request');
@@ -263,10 +296,11 @@ export class ProjectRequestService {
 
     // Throws a descriptive BadRequestException on any problem (unpaid, wrong
     // amount, wrong email, or the intent already consumed by another request).
-    await this.paymentService.verifyConsultationPaymentAnonymous(
-      dto.paymentIntentId,
-      dto.email,
-    );
+    const consultationPaymentStatus =
+      await this.paymentService.verifyConsultationPaymentAnonymous(
+        dto.paymentIntentId,
+        dto.email,
+      );
 
     const projectData = dto.projectLocationSameAsClient
       ? {
@@ -286,8 +320,7 @@ export class ProjectRequestService {
           projectZipCode: dto.projectZipCode?.trim(),
         };
 
-    const request = await this.prisma.projectRequest.create({
-      data: {
+    const request = await this.createWithPromotion(dto, {
         clientFirstName: dto.clientFirstName.trim(),
         clientMiddleName: dto.clientMiddleName?.trim(),
         clientLastName: dto.clientLastName.trim(),
@@ -322,13 +355,13 @@ export class ProjectRequestService {
         ...buildMeetingAddress(dto),
         additionalNotes: dto.additionalNotes?.trim(),
         consultationPaymentId: dto.paymentIntentId,
+        consultationPaymentStatus,
         // Account-less: no user yet, and it needs the studio's Accept/Decline.
         userId: null,
         inquiryStatus: 'AWAITING_DECISION',
         status: StatusEnum.PENDING,
         isApproved: false,
-      },
-    });
+      });
 
     this.logger.log(
       `Public project request created: ${request.id} (${request.email}, no account)`,
@@ -341,7 +374,7 @@ export class ProjectRequestService {
       await this.notificationService.createNotificationsForAdminsAndPMs({
         type: 'NEW_INQUIRY_NO_ACCOUNT',
         title: 'New Inquiry (no account)',
-        message: `${dto.clientFirstName} ${dto.clientLastName} submitted "${dto.projectName}" and paid the consultation fee. Awaiting your accept/decline.`,
+        message: `${dto.clientFirstName} ${dto.clientLastName} submitted "${dto.projectName}"${this.promotionNote(request)} and paid the consultation fee. Awaiting your accept/decline.`,
         link: staffProjectLink(request.id, 'information'),
         projectRequestId: request.id,
       });

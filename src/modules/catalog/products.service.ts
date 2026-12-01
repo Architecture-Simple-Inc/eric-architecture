@@ -10,6 +10,10 @@ import {
   ProductStatus,
   ShopItemType,
 } from '@prisma/client';
+import {
+  ShopOffer,
+  ShopPromotionsService,
+} from '../promotions/shop-promotions.service';
 import slugify from 'slugify';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CloudinaryStrategy } from 'src/upload/strategies/cloudinary.strategy';
@@ -24,7 +28,13 @@ import {
   CATALOG_FOLDERS,
   DEFAULT_PLAN_LICENSE_TEXT,
   defaultFulfillment,
+  licenseRequired,
 } from './catalog.constants';
+import {
+  PLAN_LICENSE_SETTING_KEY,
+  defaultPlanLicenseText,
+  sameLicenseText,
+} from './plan-license';
 
 /**
  * What a shopper may see of a product. Cost, file storage IDs and inventory
@@ -63,6 +73,9 @@ const ADMIN_PRODUCT_INCLUDE = {
   images: { orderBy: { order: 'asc' } },
   variants: { orderBy: { order: 'asc' } },
   files: { orderBy: { order: 'asc' } },
+  shopExpense: {
+    select: { id: true, date: true, category: true, description: true, amount: true },
+  },
   _count: { select: { orderItems: true } },
 } satisfies Prisma.ProductInclude;
 
@@ -73,6 +86,7 @@ export class ProductsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly cloudinary: CloudinaryStrategy,
+    private readonly shopPromotions: ShopPromotionsService,
   ) {}
 
   // ───────────────────────────────────────────── Storefront
@@ -91,7 +105,9 @@ export class ProductsService {
       orderBy: this.orderBy(query.sort, query.featured),
       select: PUBLIC_PRODUCT_SELECT,
     });
-    return products.map((p) => this.toPublic(p));
+    const offers = await this.shopPromotions.offersFor(products);
+    const planLicense = await defaultPlanLicenseText(this.prisma);
+    return products.map((p) => this.toPublic(p, planLicense, offers.get(p.id)));
   }
 
   async getPublic(slugOrId: string) {
@@ -104,27 +120,49 @@ export class ProductsService {
       select: PUBLIC_PRODUCT_SELECT,
     });
     if (!product) throw new NotFoundException('Product not found');
-    return this.toPublic(product);
+    const offers = await this.shopPromotions.offersFor([product]);
+    const planLicense = await defaultPlanLicenseText(this.prisma);
+    return this.toPublic(product, planLicense, offers.get(product.id));
   }
 
   private toPublic(
     product: Prisma.ProductGetPayload<{ select: typeof PUBLIC_PRODUCT_SELECT }>,
+    planLicense: string,
+    offer?: ShopOffer,
   ) {
     const isPhysical = product.fulfillment === ProductFulfillment.PHYSICAL;
     const variants = product.variants.map(({ inventory, ...v }) => ({
       ...v,
       inStock: !isPhysical || inventory > 0,
     }));
+    const needsLicense = licenseRequired(product.itemType);
     return {
       ...product,
       price: Number(product.price),
-      licenseText: product.requiresLicense
-        ? product.licenseText || DEFAULT_PLAN_LICENSE_TEXT
-        : null,
+      requiresLicense: needsLicense,
+      licenseText: needsLicense ? product.licenseText || planLicense : null,
       variants,
       inStock: !isPhysical || variants.some((v) => v.inStock),
       sizes: uniq(variants.map((v) => v.size)),
       colors: uniq(variants.map((v) => v.color)),
+      // The live Shop promotion, while it has units at the offer price. The
+      // price charged is still decided at checkout, never from this.
+      promotion:
+        offer && (offer.remaining === null || offer.remaining > 0)
+          ? {
+              code: offer.code,
+              title: offer.title,
+              summary: offer.summary,
+              regularPrice: offer.regularCents / 100,
+              promotionalPrice: offer.promoCents / 100,
+              endsAt: offer.endsAt,
+              limitedQuantity: offer.remaining !== null,
+              allowCodeStacking: offer.allowCodeStacking,
+              termsText: offer.termsText,
+              termsVersion: offer.termsVersion,
+              detailsUrl: `/offers/${encodeURIComponent(offer.code)}`,
+            }
+          : null,
     };
   }
 
@@ -143,7 +181,35 @@ export class ProductsService {
       orderBy: this.orderBy(query.sort ?? 'newest'),
       include: ADMIN_PRODUCT_INCLUDE,
     });
-    return products.map((p) => this.toAdmin(p));
+    const sold = await this.unitsSold(products.map((p) => p.id));
+    return products.map((p) => this.toAdmin(p, sold.get(p.id) ?? 0));
+  }
+
+  /**
+   * Units actually sold: on paid orders that were not refunded in full or
+   * canceled. Counting every order line, as "sold" used to, included
+   * abandoned and unpaid checkouts — a cart started twice showed "2 sold"
+   * for items never bought — so the Catalog disagreed with the order count
+   * in Financials.
+   */
+  private async unitsSold(productIds: string[]) {
+    if (!productIds.length) return new Map<string, number>();
+    const rows = await this.prisma.shopOrderItem.groupBy({
+      by: ['productId'],
+      where: {
+        productId: { in: productIds },
+        order: {
+          paidAt: { not: null },
+          status: { notIn: ['REFUNDED', 'CANCELED'] },
+        },
+      },
+      _sum: { quantity: true },
+    });
+    return new Map(
+      rows
+        .filter((r) => r.productId)
+        .map((r) => [r.productId!, r._sum.quantity ?? 0]),
+    );
   }
 
   async getAdmin(id: string) {
@@ -152,18 +218,27 @@ export class ProductsService {
       include: ADMIN_PRODUCT_INCLUDE,
     });
     if (!product) throw new NotFoundException('Product not found');
-    return this.toAdmin(product);
+    const sold = await this.unitsSold([product.id]);
+    return this.toAdmin(product, sold.get(product.id) ?? 0);
   }
 
   private toAdmin(
     product: Prisma.ProductGetPayload<{ include: typeof ADMIN_PRODUCT_INCLUDE }>,
+    soldCount = 0,
   ) {
     const { _count, ...rest } = product;
     return {
       ...rest,
       price: Number(product.price),
       unitCost: Number(product.unitCost),
+      shopExpense: product.shopExpense
+        ? { ...product.shopExpense, amount: Number(product.shopExpense.amount) }
+        : null,
+      // Any order line at all, paid or not — decides whether removing the
+      // product has history to keep.
       orderCount: _count.orderItems,
+      /** Units on paid orders. */
+      soldCount,
       totalInventory: product.variants
         .filter((v) => v.isActive)
         .reduce((sum, v) => sum + v.inventory, 0),
@@ -172,8 +247,8 @@ export class ProductsService {
 
   async create(dto: CreateProductDto, userId: string) {
     const fulfillment = dto.fulfillment ?? defaultFulfillment(dto.itemType);
-    const requiresLicense =
-      dto.requiresLicense ?? dto.itemType === ShopItemType.PLANS;
+    const isPhysical = fulfillment === ProductFulfillment.PHYSICAL;
+    const requiresLicense = licenseRequired(dto.itemType);
 
     const product = await this.prisma.product.create({
       data: {
@@ -183,10 +258,13 @@ export class ProductsService {
         itemType: dto.itemType,
         fulfillment,
         price: dto.price,
-        unitCost: dto.unitCost ?? 0,
+        // A download costs the studio nothing to deliver, so it has no unit
+        // cost and no stock expense.
+        unitCost: isPhysical ? (dto.unitCost ?? 0) : 0,
+        shopExpenseId: isPhysical ? await this.checkedExpenseId(dto.shopExpenseId) : null,
         status: ProductStatus.DRAFT,
         requiresLicense,
-        licenseText: requiresLicense ? dto.licenseText || null : null,
+        licenseText: requiresLicense ? await this.ownLicenseText(dto.licenseText) : null,
         taxCode: dto.taxCode || null,
         displayOrder: dto.displayOrder ?? 0,
         isFeatured: dto.isFeatured ?? false,
@@ -214,8 +292,14 @@ export class ProductsService {
     const fulfillment =
       dto.fulfillment ??
       (dto.itemType ? defaultFulfillment(dto.itemType) : existing.fulfillment);
-    const requiresLicense = dto.requiresLicense ?? existing.requiresLicense;
+    const isPhysical = fulfillment === ProductFulfillment.PHYSICAL;
+    const requiresLicense = licenseRequired(itemType);
     const status = dto.status ?? existing.status;
+    const shopExpenseId = !isPhysical
+      ? null
+      : dto.shopExpenseId !== undefined
+        ? await this.checkedExpenseId(dto.shopExpenseId)
+        : existing.shopExpenseId;
 
     if (status === ProductStatus.ACTIVE) {
       this.assertPublishable({
@@ -223,6 +307,20 @@ export class ProductsService {
         imageCount: existing._count.images,
         fileCount: existing._count.files,
       });
+    }
+    // Physical items go on sale only with the expense that bought their
+    // stock, so Shop Cost knows what each one cost. Checked when an item is
+    // published rather than on every save, so items already on sale before
+    // this rule can still be edited (the form asks for it anyway).
+    if (
+      status === ProductStatus.ACTIVE &&
+      existing.status !== ProductStatus.ACTIVE &&
+      isPhysical &&
+      !shopExpenseId
+    ) {
+      throw new BadRequestException(
+        "Select the Shop expense that bought this item's stock before publishing. Its unit cost is worked out from it.",
+      );
     }
 
     await this.prisma.$transaction(async (tx) => {
@@ -238,11 +336,20 @@ export class ProductsService {
           itemType,
           fulfillment,
           ...(dto.price !== undefined ? { price: dto.price } : {}),
-          ...(dto.unitCost !== undefined ? { unitCost: dto.unitCost } : {}),
+          ...(!isPhysical
+            ? { unitCost: 0 }
+            : dto.unitCost !== undefined
+              ? { unitCost: dto.unitCost }
+              : {}),
+          shopExpenseId,
           status,
           requiresLicense,
           ...(dto.licenseText !== undefined || !requiresLicense
-            ? { licenseText: requiresLicense ? dto.licenseText || null : null }
+            ? {
+                licenseText: requiresLicense
+                  ? await this.ownLicenseText(dto.licenseText)
+                  : null,
+              }
             : {}),
           ...(dto.taxCode !== undefined ? { taxCode: dto.taxCode || null } : {}),
           ...(dto.displayOrder !== undefined
@@ -465,6 +572,93 @@ export class ProductsService {
    * An active product is on sale, so it must be sellable: a picture to show,
    * and for digital goods something to deliver after payment.
    */
+  /** The Shop expense a product's stock is linked to, once it is known to exist. */
+  private async checkedExpenseId(id: string | null | undefined) {
+    if (!id) return null;
+    const expense = await this.prisma.shopExpense.findUnique({
+      where: { id },
+      select: { id: true },
+    });
+    if (!expense) throw new BadRequestException('That Shop expense no longer exists.');
+    return expense.id;
+  }
+
+  /**
+   * The license text to store on a product: its own wording, or null to sell
+   * under the current default. Text identical to the default is stored as
+   * null, so the product follows the default when the architect next changes
+   * it rather than keeping a frozen copy.
+   */
+  private async ownLicenseText(text: string | null | undefined) {
+    const trimmed = text?.trim();
+    if (!trimmed) return null;
+    const current = await defaultPlanLicenseText(this.prisma);
+    return sameLicenseText(trimmed, current) ? null : trimmed;
+  }
+
+  // ───────────────────────────────────────────── Plan agreement default
+
+  /** The agreement new plans start from, and whether it is the architect's own. */
+  async planLicenseDefault() {
+    const row = await this.prisma.siteSettings.findUnique({
+      where: { key: PLAN_LICENSE_SETTING_KEY },
+    });
+    return {
+      text: row?.value?.trim() || DEFAULT_PLAN_LICENSE_TEXT,
+      isCustom: Boolean(row?.value?.trim()),
+      standardText: DEFAULT_PLAN_LICENSE_TEXT,
+    };
+  }
+
+  /**
+   * Saves the agreement as the default for plans from now on. Plans that
+   * follow the default (no text of their own) are sold under it from the
+   * next purchase; orders already placed keep the text they were sold under.
+   */
+  async savePlanLicenseDefault(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed) throw new BadRequestException('The agreement cannot be empty.');
+    if (sameLicenseText(trimmed, DEFAULT_PLAN_LICENSE_TEXT)) {
+      // Back to the standard wording: no custom default to keep.
+      await this.prisma.siteSettings.deleteMany({
+        where: { key: PLAN_LICENSE_SETTING_KEY },
+      });
+    } else {
+      await this.prisma.siteSettings.upsert({
+        where: { key: PLAN_LICENSE_SETTING_KEY },
+        update: { value: trimmed },
+        create: {
+          key: PLAN_LICENSE_SETTING_KEY,
+          value: trimmed,
+          description: 'Plan agreement new Shop plans start from',
+        },
+      });
+    }
+    return this.planLicenseDefault();
+  }
+
+  // ───────────────────────────────────────────── Stock expenses
+
+  /**
+   * Shop expenses a product's stock can be linked to, newest first, with the
+   * products already linked to each.
+   */
+  async stockExpenseOptions() {
+    const rows = await this.prisma.shopExpense.findMany({
+      orderBy: { date: 'desc' },
+      take: 300,
+      select: {
+        id: true,
+        date: true,
+        category: true,
+        description: true,
+        amount: true,
+        products: { where: { deletedAt: null }, select: { id: true, title: true } },
+      },
+    });
+    return rows.map((r) => ({ ...r, amount: Number(r.amount) }));
+  }
+
   private assertPublishable(p: {
     fulfillment: ProductFulfillment;
     imageCount: number;

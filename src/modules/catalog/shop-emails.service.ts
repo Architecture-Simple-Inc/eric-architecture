@@ -4,6 +4,11 @@ import { ProductFulfillment } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { MailerService } from 'src/utils/email/email.service';
 import { esc, formatOrderNumber, StoredAddress } from './shop.util';
+import { buildReceiptPdf } from './shop-receipt-pdf';
+
+/** Matches SiteSettingsService's key and default (promotion dates use it too). */
+const BUSINESS_TIMEZONE_KEY = 'business_timezone';
+const DEFAULT_TIMEZONE = 'America/Los_Angeles';
 
 const money = (v: unknown) => `$${Number(v).toFixed(2)}`;
 
@@ -64,7 +69,40 @@ export class ShopEmailsService {
       .join('<br/>');
   }
 
-  /** Receipt, sent once when the payment succeeds. */
+  private async timeZone(): Promise<string> {
+    const row = await this.prisma.siteSettings.findUnique({
+      where: { key: BUSINESS_TIMEZONE_KEY },
+    });
+    try {
+      if (row?.value) {
+        new Intl.DateTimeFormat('en-US', { timeZone: row.value });
+        return row.value;
+      }
+    } catch {
+      /* fall through to the default */
+    }
+    return DEFAULT_TIMEZONE;
+  }
+
+  /** The PDF receipt for a paid order, or null if it has not been paid. */
+  async receiptPdf(
+    orderId: string,
+  ): Promise<{ filename: string; content: Buffer } | null> {
+    const order = await this.prisma.shopOrder.findUnique({
+      where: { id: orderId },
+      include: { items: true },
+    });
+    if (!order?.paidAt) return null;
+    const content = await buildReceiptPdf(order, {
+      timeZone: await this.timeZone(),
+    });
+    return {
+      filename: `Architecture-Simple-Receipt-${formatOrderNumber(order.number, order.createdAt)}.pdf`,
+      content,
+    };
+  }
+
+  /** Receipt, sent once when the payment succeeds, with the PDF attached. */
   async sendReceipt(orderId: string) {
     const order = await this.prisma.shopOrder.findUnique({
       where: { id: orderId },
@@ -81,10 +119,14 @@ export class ShopEmailsService {
     const rows = order.items
       .map((i) => {
         const options = [i.size && `Size ${i.size}`, i.color].filter(Boolean).join(' · ');
+        const promo =
+          i.promotionCode && i.regularUnitPrice !== null
+            ? `<br/><span style="color:#6b21a8;font-size:12px;">Promotional price (${esc(i.promotionCode)}) — regular ${money(i.regularUnitPrice)} each</span>`
+            : '';
         return `<tr>
           <td style="padding: 8px 0; border-bottom: 1px solid #f0f0f0;">${esc(i.title)}${
             options ? `<br/><span style="color:#6b7280;font-size:12px;">${esc(options)}</span>` : ''
-          }</td>
+          }${promo}</td>
           <td style="padding: 8px 0; border-bottom: 1px solid #f0f0f0; text-align: center;">${i.quantity}</td>
           <td style="padding: 8px 0; border-bottom: 1px solid #f0f0f0; text-align: right;">${money(i.lineSubtotal)}</td>
         </tr>`;
@@ -105,7 +147,8 @@ export class ShopEmailsService {
         ${rows}
         ${totalRow('Subtotal', money(order.subtotal))}
         ${Number(order.discountTotal) > 0 ? totalRow(`Discount${order.discountCodeText ? ` (${esc(order.discountCodeText)})` : ''}`, `−${money(order.discountTotal)}`) : ''}
-        ${hasPhysical ? totalRow('Shipping', money(order.shippingTotal)) : ''}
+        ${Number(order.promotionDiscountTotal) > 0 ? `<tr><td colspan="3" style="padding: 4px 0; color:#6b21a8; font-size:12px;">You saved ${money(order.promotionDiscountTotal)} with promotional pricing (included above).</td></tr>` : ''}
+        ${hasPhysical ? totalRow('Shipping', Number(order.shippingTotal) > 0 ? money(order.shippingTotal) : 'Free') : ''}
         ${totalRow('Taxes', money(order.taxTotal))}
         ${totalRow('Total paid', money(order.grandTotal), true)}
       </table>
@@ -123,17 +166,82 @@ export class ShopEmailsService {
       }
       ${
         hasLicense
-          ? `<p style="font-size:12px;color:#6b7280;">Plans are licensed for a single construction at one location, as accepted at checkout. The full license is on your order page.</p>`
+          ? `<p style="font-size:12px;color:#6b7280;">Plans are licensed for a single construction at one location, as accepted at checkout. Acceptance of that agreement constitutes your digital signature. The full license is on your order page.</p>`
           : ''
       }
       <p style="font-size:12px;color:#6b7280;">Need a refund? You can request one from your order page. Physical items can be returned within 30 days of delivery; digital items are refundable only before they are downloaded. See our Shop Policy for details.</p>
     `;
 
+    // The PDF is a courtesy copy: if it cannot be made, the email still goes.
+    let receipt: { filename: string; content: Buffer } | null = null;
+    try {
+      receipt = await this.receiptPdf(order.id);
+    } catch (err) {
+      this.logger.error(
+        `PDF receipt for ${number} failed: ${(err as Error).message}`,
+      );
+    }
+
     await this.mailer.sendMail({
       mailbox: 'contact',
       to: order.email,
       subject: `Your Architecture Simple order ${number}`,
-      html: this.shell('Thank you for your order', body),
+      html: this.shell(
+        'Thank you for your order',
+        body +
+          (receipt
+            ? `<p style="font-size:12px;color:#6b7280;">Your receipt is attached as a PDF.</p>`
+            : ''),
+      ),
+      attachments: receipt
+        ? [{ ...receipt, contentType: 'application/pdf' }]
+        : undefined,
+    });
+  }
+
+  /**
+   * A bank payment was made and is clearing. Sent once, when the order moves
+   * to Payment processing; the receipt follows when the money arrives.
+   */
+  async sendBankPaymentProcessing(orderId: string, verificationUrl: string | null) {
+    const order = await this.prisma.shopOrder.findUnique({ where: { id: orderId } });
+    if (!order) return;
+    const number = formatOrderNumber(order.number, order.createdAt);
+    const verify = verificationUrl
+      ? `<p>Because you entered your bank details by hand, your bank will receive two small deposits from Stripe within 1–2 business days. Confirm their amounts to start the payment:</p>
+         ${this.button(verificationUrl, 'Confirm the deposits')}`
+      : '';
+
+    await this.mailer.sendMail({
+      mailbox: 'contact',
+      to: order.email,
+      subject: `Order ${number} received – bank payment processing`,
+      html: this.shell(
+        'Thank you — your order is in',
+        `<p>Hi ${esc(order.customerName)},</p>
+         <p>We've received order <strong>${esc(number)}</strong> (${money(order.grandTotal)}). Bank payments usually take about 4 business days to clear; we'll send your receipt then, and ship or release your downloads as soon as it does.</p>
+         ${verify}
+         ${this.button(this.orderUrl(order.id, order.accessToken), 'View your order')}`,
+      ),
+    });
+  }
+
+  /** A bank payment that was clearing came back; the order is cancelled. */
+  async sendBankPaymentFailed(orderId: string) {
+    const order = await this.prisma.shopOrder.findUnique({ where: { id: orderId } });
+    if (!order) return;
+    const number = formatOrderNumber(order.number, order.createdAt);
+
+    await this.mailer.sendMail({
+      mailbox: 'contact',
+      to: order.email,
+      subject: `Payment for order ${number} did not go through`,
+      html: this.shell(
+        'Your bank payment did not go through',
+        `<p>Hi ${esc(order.customerName)},</p>
+         <p>Your bank returned the payment for order <strong>${esc(number)}</strong> (${money(order.grandTotal)}), so the order has been cancelled and nothing was charged. You're welcome to place it again with a card or another bank account.</p>
+         <p>If you have questions, just reply to this email.</p>`,
+      ),
     });
   }
 

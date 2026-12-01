@@ -19,12 +19,24 @@ import { toCents } from './shop.util';
  * - Cost of goods and Stripe fees come from the orders themselves. Manual
  *   ShopExpense rows are only for costs no order carries (production runs,
  *   bulk packaging), so nothing is counted twice.
+ * - A ShopExpense linked to a product bought that product's stock (75
+ *   T-shirts for $400). It is stock, not an expense: Shop Cost counts it as
+ *   the items sell, through each order line's unit cost ($400 ÷ 75 = $5.33),
+ *   and unsold items are not a cost yet. It is reported as `stockPurchases`
+ *   and never added to Shop Cost as well.
  */
 export interface ShopFinancials {
   orderCount: number;
   /** Product sales after discounts, before refunds. Excludes tax and shipping. */
   grossSales: number;
+  /** Discount-code savings. */
   discounts: number;
+  /**
+   * What Shop promotions took off regular prices. Informational: orders are
+   * already priced at the promotional price, so this is never subtracted
+   * from sales again.
+   */
+  promotionDiscounts: number;
   /** Refunded product + shipping, excluding the tax refunded with them. */
   refunds: number;
   /** Shop Revenue: product sales after discounts and refunds, excluding tax. */
@@ -36,9 +48,15 @@ export interface ShopFinancials {
   cost: {
     goods: number;
     processingFees: number;
+    /** Shop expenses not linked to a product's stock. */
     expenses: number;
     total: number;
   };
+  /**
+   * Stock bought in the period (Shop expenses linked to a product).
+   * Informational: it reaches Shop Cost through cost of goods as items sell.
+   */
+  stockPurchases: number;
   /** Shop Revenue + shipping − Shop Cost. */
   profit: number;
   /** Money in from customers, and money sent back to them. */
@@ -57,12 +75,14 @@ export async function computeShopFinancials(
     ...(range.to ? { lte: range.to } : {}),
   };
 
-  const [orders, expenses] = await Promise.all([
+  const expenseDates = range.from || range.to ? { date: between } : {};
+  const [orders, expenses, stock] = await Promise.all([
     prisma.shopOrder.findMany({
       where: { paidAt: { not: null, ...between } },
       select: {
         subtotal: true,
         discountTotal: true,
+        promotionDiscountTotal: true,
         shippingTotal: true,
         taxTotal: true,
         grandTotal: true,
@@ -72,13 +92,18 @@ export async function computeShopFinancials(
       },
     }),
     prisma.shopExpense.aggregate({
-      where: range.from || range.to ? { date: between } : {},
+      where: { ...expenseDates, products: { none: {} } },
+      _sum: { amount: true },
+    }),
+    prisma.shopExpense.aggregate({
+      where: { ...expenseDates, products: { some: {} } },
       _sum: { amount: true },
     }),
   ]);
 
   let grossSales = 0;
   let discounts = 0;
+  let promotionDiscounts = 0;
   let refunds = 0;
   let revenue = 0;
   let shipping = 0;
@@ -98,6 +123,7 @@ export async function computeShopFinancials(
 
     grossSales += net;
     discounts += toCents(o.discountTotal);
+    promotionDiscounts += toCents(o.promotionDiscountTotal);
     revenue += Math.round(net * kept);
     shipping += Math.round(ship * kept);
     refunds += Math.round((net + ship) * (1 - kept));
@@ -116,6 +142,7 @@ export async function computeShopFinancials(
     orderCount: orders.length,
     grossSales: d(grossSales),
     discounts: d(discounts),
+    promotionDiscounts: d(promotionDiscounts),
     refunds: d(refunds),
     revenue: d(revenue),
     shippingRevenue: d(shipping),
@@ -126,6 +153,7 @@ export async function computeShopFinancials(
       expenses: d(expenseCents),
       total: d(costCents),
     },
+    stockPurchases: d(toCents(stock._sum.amount ?? 0)),
     profit: d(revenue + shipping - costCents),
     paymentsReceived: d(paymentsReceived),
     refundsPaid: d(refundsPaid),

@@ -8,6 +8,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   Query,
   UploadedFile,
   UseInterceptors,
@@ -18,6 +19,7 @@ import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import { StudioVideosService } from './studio-videos.service';
 import {
   CreateStudioVideoDto,
+  FeatureStudioVideoDto,
   StudioVideoQueryDto,
   UpdateStudioVideoDto,
 } from './dto/studio-video.dto';
@@ -34,6 +36,12 @@ export class StudioVideosController {
   @Get()
   async list(@Query() query: StudioVideoQueryDto) {
     return { success: true, data: await this.videos.listPublic(query) };
+  }
+
+  /** The video on the home page hero, or null. Public. */
+  @Get('home')
+  async homeFeature() {
+    return { success: true, data: await this.videos.homeFeature() };
   }
 
   @Get('admin/all')
@@ -65,6 +73,22 @@ export class StudioVideosController {
     @Body() dto: UpdateStudioVideoDto,
   ) {
     return { success: true, data: await this.videos.update(id, dto) };
+  }
+
+  /** Puts the video on the home page with the chosen frame. */
+  @Put(':id/home')
+  @CatalogManager()
+  async featureOnHome(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: FeatureStudioVideoDto,
+  ) {
+    return { success: true, data: await this.videos.featureOnHome(id, dto) };
+  }
+
+  @Delete(':id/home')
+  @CatalogManager()
+  async removeFromHome(@Param('id', ParseUUIDPipe) id: string) {
+    return { success: true, data: await this.videos.removeFromHome(id) };
   }
 
   @Delete(':id')
