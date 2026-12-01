@@ -2278,6 +2278,13 @@ model StudioVideo {
   thumbnailUrl      String?
   thumbnailPublicId String?
 
+  /// Set while the video is the home page hero: when it was put there, the
+  /// frame of the video shown as the hero picture, and (for an upload) the
+  /// second that frame was taken from. One video at a time.
+  homeFeaturedAt DateTime?
+  homeFrameUrl   String?
+  homeFrameTime  Float?
+
   displayOrder Int       @default(0)
   uploadDate   DateTime  @default(now())
   publishedAt  DateTime?

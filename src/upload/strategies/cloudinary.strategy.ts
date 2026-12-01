@@ -481,6 +481,22 @@ export class CloudinaryStrategy {
   }
 
   /** The poster frame Cloudinary renders for an uploaded video. */
+  /**
+   * One frame of an uploaded video as a large JPEG, for the home page hero.
+   * Cloudinary renders it on request from the second given.
+   */
+  videoFrameUrl(publicId: string, seconds: number): string {
+    return cloudinary.url(publicId, {
+      resource_type: 'video',
+      format: 'jpg',
+      secure: true,
+      transformation: [
+        { start_offset: seconds.toFixed(2) },
+        { width: 2400, crop: 'limit', quality: 'auto' },
+      ],
+    });
+  }
+
   videoPosterUrl(publicId: string): string {
     return cloudinary.url(publicId, {
       resource_type: 'video',
