@@ -122,3 +122,25 @@ export class CreateShopExpenseDto {
   @Min(0.01)
   amount!: number;
 }
+
+/** Corrects a Shop expense; only the fields given change. */
+export class UpdateShopExpenseDto {
+  @IsOptional()
+  @IsDateString()
+  date?: string;
+
+  @IsOptional()
+  @IsIn(SHOP_EXPENSE_CATEGORIES)
+  category?: (typeof SHOP_EXPENSE_CATEGORIES)[number];
+
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(300)
+  description?: string;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  amount?: number;
+}
