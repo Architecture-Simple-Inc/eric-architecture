@@ -20,6 +20,7 @@ import {
   OrderListQueryDto,
   OrderRangeQueryDto,
   RejectRefundDto,
+  UpdateShopExpenseDto,
 } from './dto/shop-admin.dto';
 import { ShopOrderManager } from './catalog.guards';
 
@@ -60,6 +61,14 @@ export class ShopAdminController {
     @CurrentUser() user: client.User,
   ) {
     return { success: true, data: await this.admin.createExpense(dto, user.id) };
+  }
+
+  @Patch('expenses/:expenseId')
+  async updateExpense(
+    @Param('expenseId', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateShopExpenseDto,
+  ) {
+    return { success: true, data: await this.admin.updateExpense(id, dto) };
   }
 
   @Delete('expenses/:expenseId')

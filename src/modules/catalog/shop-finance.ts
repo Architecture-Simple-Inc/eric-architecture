@@ -12,18 +12,13 @@ import { toCents } from './shop.util';
  * - An order belongs to the period it was **paid** in.
  * - Refunds are spread across the order proportionally (refunded ÷ total
  *   paid), so a refund reduces product revenue, shipping and sales tax by the
- *   same share. Cost of goods follows the same share, on the basis that
- *   refunded goods come back; Stripe keeps its fee on refunds, so the fee
- *   does not.
+ *   same share. Stripe keeps its fee on refunds, so the fee does not.
  * - Sales tax is a liability held for the state, never revenue.
- * - Cost of goods and Stripe fees come from the orders themselves. Manual
- *   ShopExpense rows are only for costs no order carries (production runs,
- *   bulk packaging), so nothing is counted twice.
- * - A ShopExpense linked to a product bought that product's stock (75
- *   T-shirts for $400). It is stock, not an expense: Shop Cost counts it as
- *   the items sell, through each order line's unit cost ($400 ÷ 75 = $5.33),
- *   and unsold items are not a cost yet. It is reported as `stockPurchases`
- *   and never added to Shop Cost as well.
+ * - Shop Cost is the Shop expenses recorded in the expense ledger, each on
+ *   its own date — stock included, in full, the day it is bought. Nothing is
+ *   costed per sale (there is no cost of goods), so nothing is counted twice.
+ * - Stripe's fees come from the orders themselves, reported apart from Shop
+ *   Cost.
  */
 export interface ShopFinancials {
   orderCount: number;
@@ -46,17 +41,12 @@ export interface ShopFinancials {
   /** Held for the state; a liability, not revenue. */
   salesTaxCollected: number;
   cost: {
-    goods: number;
     processingFees: number;
-    /** Shop expenses not linked to a product's stock. */
+    /** Shop Cost: every Shop expense in the period, stock included. */
     expenses: number;
+    /** Shop Cost plus card processing fees. */
     total: number;
   };
-  /**
-   * Stock bought in the period (Shop expenses linked to a product).
-   * Informational: it reaches Shop Cost through cost of goods as items sell.
-   */
-  stockPurchases: number;
   /** Shop Revenue + shipping − Shop Cost. */
   profit: number;
   /** Money in from customers, and money sent back to them. */
@@ -76,7 +66,7 @@ export async function computeShopFinancials(
   };
 
   const expenseDates = range.from || range.to ? { date: between } : {};
-  const [orders, expenses, stock] = await Promise.all([
+  const [orders, expenses] = await Promise.all([
     prisma.shopOrder.findMany({
       where: { paidAt: { not: null, ...between } },
       select: {
@@ -87,16 +77,11 @@ export async function computeShopFinancials(
         taxTotal: true,
         grandTotal: true,
         refundedTotal: true,
-        costTotal: true,
         stripeFee: true,
       },
     }),
     prisma.shopExpense.aggregate({
-      where: { ...expenseDates, products: { none: {} } },
-      _sum: { amount: true },
-    }),
-    prisma.shopExpense.aggregate({
-      where: { ...expenseDates, products: { some: {} } },
+      where: expenseDates,
       _sum: { amount: true },
     }),
   ]);
@@ -108,7 +93,6 @@ export async function computeShopFinancials(
   let revenue = 0;
   let shipping = 0;
   let tax = 0;
-  let goods = 0;
   let fees = 0;
   let paymentsReceived = 0;
   let refundsPaid = 0;
@@ -128,14 +112,13 @@ export async function computeShopFinancials(
     shipping += Math.round(ship * kept);
     refunds += Math.round((net + ship) * (1 - kept));
     tax += Math.round(toCents(o.taxTotal) * kept);
-    goods += Math.round(toCents(o.costTotal) * kept);
     fees += toCents(o.stripeFee);
     paymentsReceived += grand;
     refundsPaid += refunded;
   }
 
   const expenseCents = toCents(expenses._sum.amount ?? 0);
-  const costCents = goods + fees + expenseCents;
+  const costCents = fees + expenseCents;
   const d = (c: number) => c / 100;
 
   return {
@@ -148,12 +131,10 @@ export async function computeShopFinancials(
     shippingRevenue: d(shipping),
     salesTaxCollected: d(tax),
     cost: {
-      goods: d(goods),
       processingFees: d(fees),
       expenses: d(expenseCents),
       total: d(costCents),
     },
-    stockPurchases: d(toCents(stock._sum.amount ?? 0)),
     profit: d(revenue + shipping - costCents),
     paymentsReceived: d(paymentsReceived),
     refundsPaid: d(refundsPaid),

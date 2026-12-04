@@ -1239,10 +1239,6 @@ export class FinancialLogService {
       },
       orderBy: { date: 'asc' },
     });
-    // Linked to a product, an expense bought its stock. Shop Cost counts that
-    // as the items sell, through cost of goods, so it is listed but not
-    // counted again here.
-    const isStock = (e: (typeof expenses)[number]) => e.products.length > 0;
 
     const sheet = new Sheet(TAB.shop);
     titleRows(
@@ -1256,8 +1252,8 @@ export class FinancialLogService {
     // F Product subtotal · G Discount · H Net product sales · I Shipping ·
     // J Sales tax · K Grand total · L Refunded · M Kept share ·
     // N Shop revenue · O Shipping revenue · P Sales tax held ·
-    // Q Goods cost (at sale) · R Cost of goods (kept) · S Card processing fee ·
-    // T Order profit · U Discount code · V Order ID · W Stripe payment ID
+    // Q Card processing fee · R Order profit (before Shop expenses) ·
+    // S Discount code · T Order ID · U Stripe payment ID
     sheet.push(
       header([
         'Paid date',
@@ -1276,10 +1272,8 @@ export class FinancialLogService {
         'Shop revenue',
         'Shipping revenue',
         'Sales tax held (liability)',
-        'Goods cost (at sale)',
-        'Cost of goods (kept)',
         'Card processing fee',
-        'Order profit',
+        'Order profit (before Shop expenses)',
         'Discount code',
         'Order ID',
         'Stripe payment ID',
@@ -1293,7 +1287,6 @@ export class FinancialLogService {
       revenue: 0,
       shipping: 0,
       tax: 0,
-      goods: 0,
       fees: 0,
       grand: 0,
       refunded: 0,
@@ -1307,12 +1300,10 @@ export class FinancialLogService {
       const revenue = Math.round(net * kept);
       const shipping = Math.round(cents(o.shippingTotal) * kept);
       const tax = Math.round(cents(o.taxTotal) * kept);
-      const goods = Math.round(cents(o.costTotal) * kept);
       const fee = cents(o.stripeFee);
       t.revenue += revenue;
       t.shipping += shipping;
       t.tax += tax;
-      t.goods += goods;
       t.fees += fee;
       t.grand += grand;
       t.refunded += refunded;
@@ -1344,12 +1335,10 @@ export class FinancialLogService {
         money(d(revenue), `ROUND(${ref(7, r)}*${ref(12, r)},2)`),
         money(d(shipping), `ROUND(${ref(8, r)}*${ref(12, r)},2)`),
         money(d(tax), `ROUND(${ref(9, r)}*${ref(12, r)},2)`),
-        money(num(o.costTotal)),
-        money(d(goods), `ROUND(${ref(16, r)}*${ref(12, r)},2)`),
         money(d(fee)),
         money(
-          d(revenue + shipping - goods - fee),
-          `${ref(13, r)}+${ref(14, r)}-${ref(17, r)}-${ref(18, r)}`,
+          d(revenue + shipping - fee),
+          `${ref(13, r)}+${ref(14, r)}-${ref(16, r)}`,
         ),
         o.discountCodeText || '',
         o.id,
@@ -1374,26 +1363,17 @@ export class FinancialLogService {
       cell(d(t.revenue), 'moneyTotal', `SUM(${range(13)})`),
       cell(d(t.shipping), 'moneyTotal', `SUM(${range(14)})`),
       cell(d(t.tax), 'moneyTotal', `SUM(${range(15)})`),
-      { s: 'totalLabel' },
-      cell(d(t.goods), 'moneyTotal', `SUM(${range(17)})`),
-      cell(d(t.fees), 'moneyTotal', `SUM(${range(18)})`),
+      cell(d(t.fees), 'moneyTotal', `SUM(${range(16)})`),
       cell(
-        d(t.revenue + t.shipping - t.goods - t.fees),
+        d(t.revenue + t.shipping - t.fees),
         'moneyTotal',
-        `SUM(${range(19)})`,
+        `SUM(${range(17)})`,
       ),
     ]);
 
-    // Shop expenses — costs no order carries (production runs, packaging) —
-    // and stock purchases, which reach Shop Cost through cost of goods.
+    // Shop expenses: Shop Cost, every one in full on its date, stock included.
     sheet.push();
-    sheet.push([{ v: 'Shop expenses and stock purchases', s: 'section' }]);
-    sheet.push([
-      {
-        v: 'Stock: an expense linked to a product bought its stock. It reaches Shop Cost as the items sell (cost of goods above), so it is not counted as an expense as well.',
-        s: 'note',
-      },
-    ]);
+    sheet.push([{ v: 'Shop expenses (Shop Cost)', s: 'section' }]);
     sheet.push(
       header([
         'Date',
@@ -1402,7 +1382,6 @@ export class FinancialLogService {
         'Description',
         'Recorded by',
         'Amount',
-        'Counted as',
         'Stock for',
         'Expense ID',
       ]),
@@ -1418,39 +1397,27 @@ export class FinancialLogService {
         e.description,
         e.createdBy?.name || '',
         money(num(e.amount)),
-        isStock(e) ? 'Stock' : 'Expense',
         e.products.map((p) => p.title).join(', '),
         e.id,
       ]);
     }
     const expEnd = sheet.rows.length;
-    const expenseCents = sum(
-      expenses.filter((e) => !isStock(e)).map((e) => cents(e.amount)),
-    );
-    const stockCents = sum(
-      expenses.filter(isStock).map((e) => cents(e.amount)),
-    );
-    const countedAs = (what: string) =>
-      `SUMIFS(${col(5, expStart, expEnd)},${col(6, expStart, expEnd)},${fStr(what)})`;
+    const expenseCents = sum(expenses.map((e) => cents(e.amount)));
     const expTotalRow = sheet.next;
     sheet.push([
       { v: 'Total Shop expenses', s: 'totalLabel' },
       ...Array.from({ length: 4 }, () => ({ s: 'totalLabel' as const })),
-      cell(d(expenseCents), 'moneyTotal', countedAs('Expense')),
-    ]);
-    sheet.push([
-      'Stock bought (counted as the items sell)',
-      null,
-      null,
-      null,
-      null,
-      money(d(stockCents), countedAs('Stock')),
+      cell(
+        d(expenseCents),
+        'moneyTotal',
+        expenses.length ? `SUM(${col(5, expStart, expEnd)})` : undefined,
+      ),
     ]);
 
     // The Shop panel on the Financial Summary.
     const at = (c: number, row: number) => ref(c, row);
-    const shopCost = d(t.goods + expenseCents);
-    const profit = d(t.revenue + t.shipping - t.goods - t.fees - expenseCents);
+    const shopCost = d(expenseCents);
+    const profit = d(t.revenue + t.shipping - t.fees - expenseCents);
     sheet.push();
     sheet.push([{ v: 'Shop totals', s: 'section' }]);
     sheet.push(header(['Line', null, null, 'Amount']));
@@ -1462,18 +1429,12 @@ export class FinancialLogService {
         at(13, orderTotalRow),
       ],
       ['Shipping revenue', d(t.shipping), at(14, orderTotalRow)],
-      ['Shop Cost: cost of goods', d(t.goods), at(17, orderTotalRow)],
-      ['Shop Cost: Shop expenses', d(expenseCents), at(5, expTotalRow)],
-      [
-        'Shop Cost (goods + expenses)',
-        shopCost,
-        `${at(17, orderTotalRow)}+${at(5, expTotalRow)}`,
-      ],
-      ['Card processing fees', d(t.fees), at(18, orderTotalRow)],
+      ['Shop Cost (Shop expenses)', shopCost, at(5, expTotalRow)],
+      ['Card processing fees', d(t.fees), at(16, orderTotalRow)],
       [
         'Shop profit (revenue + shipping − Shop Cost − card fees)',
         profit,
-        `${at(13, orderTotalRow)}+${at(14, orderTotalRow)}-${at(17, orderTotalRow)}-${at(5, expTotalRow)}-${at(18, orderTotalRow)}`,
+        `${at(13, orderTotalRow)}+${at(14, orderTotalRow)}-${at(5, expTotalRow)}-${at(16, orderTotalRow)}`,
       ],
       [
         'Sales tax collected — held for the state, not profit or loss',
@@ -1511,22 +1472,16 @@ export class FinancialLogService {
           site: site.shop.shippingRevenue,
         },
         {
-          label: 'Shop Cost (goods + expenses)',
-          f: `${at(17, orderTotalRow)}+${at(5, expTotalRow)}`,
+          label: 'Shop Cost (Shop expenses)',
+          f: at(5, expTotalRow),
           v: shopCost,
-          site: site.shop.cost.goods + site.shop.cost.expenses,
+          site: site.shop.cost.expenses,
         },
         {
           label: 'Card processing fees',
-          f: at(18, orderTotalRow),
+          f: at(16, orderTotalRow),
           v: d(t.fees),
           site: site.shop.cost.processingFees,
-        },
-        {
-          label: 'Stock bought (not counted as an expense)',
-          f: at(5, expTotalRow + 1),
-          v: d(stockCents),
-          site: site.shop.stockPurchases,
         },
         {
           label: 'Shop profit',
@@ -1564,11 +1519,11 @@ export class FinancialLogService {
         name: sheet.name,
         rows: sheet.rows,
         widths: [
-          11, 9, 24, 44, 14, 13, 12, 13, 13, 12, 13, 12, 10, 13, 13, 14, 13, 13,
-          13, 13, 14, 38, 30,
+          11, 9, 24, 44, 14, 13, 12, 13, 13, 12, 13, 12, 10, 13, 13, 14, 13, 16,
+          14, 38, 30,
         ],
         freezeBelowRow: DATA_START,
-        autoFilter: `A${HEADER_ROW}:W${last}`,
+        autoFilter: `A${HEADER_ROW}:U${last}`,
       } satisfies XlsxSheet,
     };
   }

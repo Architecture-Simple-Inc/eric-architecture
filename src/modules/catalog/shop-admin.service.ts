@@ -23,6 +23,7 @@ import {
   MarkShippedDto,
   OrderListQueryDto,
   OrderRangeQueryDto,
+  UpdateShopExpenseDto,
 } from './dto/shop-admin.dto';
 
 /** Orders that took money. Unpaid and abandoned checkouts are not orders. */
@@ -424,12 +425,11 @@ export class ShopAdminService {
       orderBy: { date: 'desc' },
       include: {
         createdBy: { select: { name: true, email: true } },
-        // Linked to a product, an expense bought its stock: Shop Cost counts
-        // it as the items sell, not as an expense.
+        // The products whose stock it bought, for reference.
         products: { select: { id: true, title: true } },
       },
     });
-    return rows.map((r) => ({ ...r, amount: Number(r.amount), isStock: r.products.length > 0 }));
+    return rows.map((r) => ({ ...r, amount: Number(r.amount) }));
   }
 
   async createExpense(dto: CreateShopExpenseDto, userId: string) {
@@ -441,6 +441,22 @@ export class ShopAdminService {
         description: dto.description.trim(),
         amount: dto.amount,
         createdById: userId,
+      },
+    });
+    return { ...row, amount: Number(row.amount) };
+  }
+
+  async updateExpense(id: string, dto: UpdateShopExpenseDto) {
+    const existing = await this.prisma.shopExpense.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Expense not found');
+    const row = await this.prisma.shopExpense.update({
+      where: { id },
+      data: {
+        // Noon, so the stored date stays on the chosen day in any time zone.
+        ...(dto.date ? { date: new Date(`${dto.date.slice(0, 10)}T12:00:00`) } : {}),
+        ...(dto.category ? { category: dto.category } : {}),
+        ...(dto.description !== undefined ? { description: dto.description.trim() } : {}),
+        ...(dto.amount !== undefined ? { amount: dto.amount } : {}),
       },
     });
     return { ...row, amount: Number(row.amount) };
