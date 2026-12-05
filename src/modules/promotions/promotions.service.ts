@@ -757,7 +757,8 @@ export class PromotionsService {
       where: { id },
       include: { product: { select: productSelect } },
     });
-    if (!row || row.deletedAt) throw new NotFoundException('Promotion not found');
+    if (!row || row.deletedAt)
+      throw new NotFoundException('Promotion not found');
     return row;
   }
 
