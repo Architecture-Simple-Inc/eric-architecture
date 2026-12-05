@@ -41,7 +41,7 @@ export function pricingSummary(
   switch (pricingType) {
     case PromotionPricingType.FIXED_PRICE:
       return type === PromotionType.ARCHITECTURAL
-        ? `Architectural services for ${usd(value)}`
+        ? `Architectural Services for ${usd(value)}`
         : `Now ${usd(value)}`;
     case PromotionPricingType.PERCENT_OFF:
       return `${value}% off${subject}`;

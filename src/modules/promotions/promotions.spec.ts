@@ -49,7 +49,7 @@ describe('promotion pricing', () => {
         PromotionPricingType.FIXED_PRICE,
         19995,
       ),
-    ).toBe('Architectural services for $19,995');
+    ).toBe('Architectural Services for $19,995');
     expect(
       pricingSummary(PromotionType.SHOP, PromotionPricingType.AMOUNT_OFF, 10),
     ).toBe('$10 off');
