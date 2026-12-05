@@ -61,7 +61,7 @@ export class PromotionsService {
   async list(archived: boolean) {
     const [rows, featuredId] = await Promise.all([
       this.prisma.promotion.findMany({
-        where: { archivedAt: archived ? { not: null } : null },
+        where: { archivedAt: archived ? { not: null } : null, deletedAt: null },
         include: { product: { select: productSelect } },
         orderBy: [{ updatedAt: 'desc' }],
       }),
@@ -243,15 +243,29 @@ export class PromotionsService {
   }
 
   /** Only a draft nobody has ever seen may be deleted; everything else is kept. */
+  /**
+   * Delete from the dashboard. A draft that was never published is removed
+   * outright. A published one is ended if it is still running, taken off the
+   * homepage, archived and hidden: its row stays, because projects, proposals,
+   * orders and the terms versions people agreed to still refer to it.
+   */
   async remove(id: string) {
     const current = await this.findOrThrow(id);
-    if (current.publishedAt) {
-      throw new BadRequestException(
-        'Published promotions are kept for their history. Archive it instead.',
-      );
+    if (!current.publishedAt) {
+      await this.prisma.promotion.delete({ where: { id } });
+      await this.releaseImage(current.imagePublicId, id);
+      return { id };
     }
-    await this.prisma.promotion.delete({ where: { id } });
-    await this.releaseImage(current.imagePublicId, id);
+
+    if (isLive(current.status)) {
+      await this.close(id, PromotionStatus.CLOSED, 'DELETED');
+    }
+    const now = new Date();
+    await this.prisma.promotion.update({
+      where: { id },
+      data: { archivedAt: current.archivedAt ?? now, deletedAt: now },
+    });
+    await this.unfeatureIf(id);
     return { id };
   }
 
@@ -743,7 +757,8 @@ export class PromotionsService {
       where: { id },
       include: { product: { select: productSelect } },
     });
-    if (!row) throw new NotFoundException('Promotion not found');
+    if (!row || row.deletedAt)
+      throw new NotFoundException('Promotion not found');
     return row;
   }
 

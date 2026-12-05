@@ -2395,6 +2395,10 @@ model Promotion {
   publishedAt     DateTime?
   closedAt        DateTime?
   archivedAt      DateTime?
+  /// Deleted from the dashboard. A published promotion is never removed from
+  /// the database: projects, proposals and orders keep pointing at it and at
+  /// the terms people agreed to. It is archived too, so nothing public uses it.
+  deletedAt       DateTime?
 
   // Homepage content
   title       String
@@ -2448,6 +2452,7 @@ model Promotion {
   @@index([type])
   @@index([productId])
   @@index([archivedAt])
+  @@index([deletedAt])
   @@map("promotions")
 }
 
