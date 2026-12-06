@@ -30,6 +30,8 @@ import { UpdateMediaContentDto } from './dto/update-media-content.dto';
 import { UpdateMediaAssetDto } from './dto/update-media-asset.dto';
 import { ReorderMediaAssetsDto } from './dto/reorder-media-assets.dto';
 import { MediaQueryDto } from './dto/media-query.dto';
+import { SetHomeImageDto } from './dto/home-image.dto';
+import { HOME_DEVICES, type HomeDevice } from './home-images';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import * as client from '@prisma/client';
 import { MediaRoles } from 'src/common/constant/roles.constant';
@@ -287,11 +289,60 @@ export class MediaController {
           HttpStatus.NOT_FOUND,
         );
       }
+      // e.g. "can't be featured yet": the reason has to reach the editor.
+      if (error instanceof HttpException) throw error;
       throw new HttpException(
         { status: 'error', message: 'Failed to update media content' },
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
+  }
+
+  // ───────── Homepage images (see home-images.ts) ─────────
+
+  /** A signature for uploading a homepage image straight to Cloudinary. */
+  @Post('home-images/sign')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(...MediaRoles)
+  signHomeImageUpload() {
+    return { status: 'success', data: this.mediaService.signHomeImageUpload() };
+  }
+
+  /** Both homepage images of a project, checked against the requirements. */
+  @Get(':id/home-images')
+  @UseGuards(JwtAuthGuard, RolesGuard, SectionGuard)
+  @Roles(
+    UserRole.SUPER_ADMIN,
+    UserRole.ADMIN,
+    UserRole.MEDIA_MANAGER,
+    UserRole.EMPLOYEE,
+  )
+  @Section('media')
+  async homeImages(@Param('id', ParseUUIDPipe) id: string) {
+    return { status: 'success', data: await this.mediaService.homeImagesReport(id) };
+  }
+
+  /** Choose, upload or reset the desktop or mobile homepage image. */
+  @Patch(':id/home-images/:device')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(...MediaRoles)
+  async setHomeImage(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('device') device: string,
+    @Body() dto: SetHomeImageDto,
+    @CurrentUser() user: client.User,
+  ) {
+    if (!HOME_DEVICES.includes(device as HomeDevice)) {
+      throw new BadRequestException('device must be desktop or mobile');
+    }
+    const data = await this.mediaService.setHomeImage(
+      id,
+      device as HomeDevice,
+      dto,
+      user.id,
+      user.role,
+    );
+    return { status: 'success', data };
   }
 
   @Patch(':id/assets/:assetId')
