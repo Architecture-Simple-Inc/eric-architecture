@@ -485,6 +485,15 @@ model MediaContent {
   isFeatured    Boolean @default(false)
   featuredOrder Int?
 
+  // What the home page hero shows for this project: one image for wide
+  // screens, one for phones (see media/home-images.ts for the requirements
+  // both must meet before the project can be featured). Null uses the cover
+  // photo with its own desktop/mobile crop. {assetId} picks another of the
+  // project's photos; {url, publicId, width, height} is an image uploaded
+  // only for the home page, kept out of the portfolio gallery.
+  homeDesktopImage Json?
+  homeMobileImage  Json?
+
   // Cover/Thumbnail
   coverImage     String?
   thumbnailImage String?

@@ -17,6 +17,17 @@ import slugify from 'slugify';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CloudinaryStrategy } from 'src/upload/strategies/cloudinary.strategy';
 import {
+  HOME_IMAGE_FOLDER_PREFIX,
+} from './home-images.constants';
+import {
+  buildHomeImagesReport,
+  describeHomeImageProblems,
+  parseStoredHomeImage,
+  type HomeDevice,
+  type HomePhoto,
+} from './home-images';
+import { SetHomeImageDto } from './dto/home-image.dto';
+import {
   CreateMediaCommentDto,
   CreateMediaContentDto,
 } from './dto/create-media-content.dto';
@@ -239,6 +250,21 @@ export class MediaService {
       throw new ForbiddenException('Not authorized to update this content');
     }
 
+    // A project can only go on the home page once both of its homepage
+    // images meet the requirements. One already there stays until removed.
+    if (
+      dto.isFeatured === true &&
+      !media.isFeatured &&
+      media.contentType !== MediaContentType.HOME_HERO
+    ) {
+      const report = await this.homeImagesReport(id);
+      if (!report.eligible) {
+        throw new BadRequestException(
+          `This project can't be featured on the home page yet. ${describeHomeImageProblems(report)}`,
+        );
+      }
+    }
+
     // Special handling for HOME_HERO isFeatured
     if (media.contentType === MediaContentType.HOME_HERO && dto.isFeatured === true) {
       await this.prisma.mediaContent.updateMany({
@@ -400,6 +426,151 @@ export class MediaService {
     return { message: 'Image removed successfully' };
   }
 
+  // ───────────────────── Homepage images ─────────────────────
+
+  /** The project's still photos, in gallery order: what a homepage image can come from. */
+  private async homePhotos(mediaId: string): Promise<HomePhoto[]> {
+    return this.prisma.mediaAsset.findMany({
+      where: { mediaContentId: mediaId, type: AssetType.IMAGE_2D },
+      orderBy: { order: 'asc' },
+      select: { id: true, cdnUrl: true, width: true, height: true, crop: true },
+    });
+  }
+
+  /** Both homepage images, resolved and checked against the requirements. */
+  async homeImagesReport(mediaId: string) {
+    const media = await this.prisma.mediaContent.findUnique({
+      where: { id: mediaId },
+      select: { id: true, homeDesktopImage: true, homeMobileImage: true },
+    });
+    if (!media) throw new NotFoundException('Media not found');
+    const photos = await this.homePhotos(mediaId);
+    return {
+      ...buildHomeImagesReport(
+        { desktop: media.homeDesktopImage, mobile: media.homeMobileImage },
+        photos,
+      ),
+      // For the picker: every photo the project has.
+      photos: photos.map((p) => ({
+        id: p.id,
+        url: p.cdnUrl,
+        width: p.width,
+        height: p.height,
+        crop: p.crop,
+      })),
+    };
+  }
+
+  /**
+   * The resolved homepage images of the featured items in a list, for the
+   * hero. Only featured items: nothing else is shown there.
+   */
+  private async homeImagesFor(
+    items: { id: string; isFeatured: boolean; homeDesktopImage: unknown; homeMobileImage: unknown }[],
+  ) {
+    const result = new Map<string, Omit<ReturnType<typeof buildHomeImagesReport>, 'requirements'>>();
+    const featured = items.filter((i) => i.isFeatured);
+    if (featured.length === 0) return result;
+    const photos = await this.prisma.mediaAsset.findMany({
+      where: {
+        mediaContentId: { in: featured.map((i) => i.id) },
+        type: AssetType.IMAGE_2D,
+      },
+      orderBy: { order: 'asc' },
+      select: { id: true, mediaContentId: true, cdnUrl: true, width: true, height: true, crop: true },
+    });
+    for (const item of featured) {
+      const own = photos.filter((p) => p.mediaContentId === item.id);
+      // The hero reads `desktop.image` / `mobile.image`; the dashboard reads
+      // `eligible` to flag a featured project whose images fall short.
+      const { desktop, mobile, eligible } = buildHomeImagesReport(
+        { desktop: item.homeDesktopImage, mobile: item.homeMobileImage },
+        own,
+      );
+      result.set(item.id, { desktop, mobile, eligible });
+    }
+    return result;
+  }
+
+  /** A signature for uploading a homepage image straight to Cloudinary. */
+  signHomeImageUpload() {
+    return this.cloudinary.signDirectUpload({
+      folder: HOME_IMAGE_FOLDER_PREFIX,
+      resourceType: 'image',
+      type: 'upload',
+    });
+  }
+
+  /** Choose, upload or reset one device's homepage image. Returns the new report. */
+  async setHomeImage(
+    mediaId: string,
+    device: HomeDevice,
+    dto: SetHomeImageDto,
+    userId: string,
+    userRole: UserRole,
+  ) {
+    const media = await this.prisma.mediaContent.findUnique({
+      where: { id: mediaId },
+      select: { id: true, createdById: true, homeDesktopImage: true, homeMobileImage: true },
+    });
+    if (!media) throw new NotFoundException('Media not found');
+    if (!this.allowedMediaRoles.has(userRole) && media.createdById !== userId) {
+      throw new ForbiddenException('Not authorized to edit this media');
+    }
+
+    const given = [dto.assetId, dto.publicId, dto.reset ? true : undefined].filter(
+      (v) => v !== undefined,
+    );
+    if (given.length !== 1) {
+      throw new BadRequestException('Send one of assetId, publicId or reset');
+    }
+
+    let next: Prisma.InputJsonValue | typeof Prisma.DbNull = Prisma.DbNull;
+    if (dto.assetId) {
+      const asset = await this.prisma.mediaAsset.findUnique({
+        where: { id: dto.assetId },
+        select: { mediaContentId: true, type: true },
+      });
+      if (!asset || asset.mediaContentId !== mediaId || asset.type !== AssetType.IMAGE_2D) {
+        throw new BadRequestException('That photo is not one of this project\'s images');
+      }
+      next = { assetId: dto.assetId };
+    } else if (dto.publicId) {
+      // Sizes come from Cloudinary, not from the browser: they decide eligibility.
+      const resource = await this.cloudinary.getResource(dto.publicId, {
+        resourceType: 'image',
+        type: 'upload',
+      });
+      if (!resource?.secure_url || !resource.width || !resource.height) {
+        throw new BadRequestException('The uploaded image could not be found. Please upload it again.');
+      }
+      next = {
+        url: resource.secure_url,
+        publicId: dto.publicId,
+        width: resource.width,
+        height: resource.height,
+      };
+    }
+
+    const column = device === 'desktop' ? 'homeDesktopImage' : 'homeMobileImage';
+    const previous = parseStoredHomeImage(media[column]);
+    await this.prisma.mediaContent.update({
+      where: { id: mediaId },
+      data: { [column]: next },
+    });
+
+    // A home-page-only upload that has just been replaced is no longer used.
+    if (previous && 'publicId' in previous && previous.publicId !== dto.publicId) {
+      try {
+        await this.cloudinary.deleteMultiple([previous.publicId]);
+      } catch (error) {
+        console.error(`Failed to remove replaced home image ${previous.publicId}`, error);
+      }
+    }
+
+    return this.homeImagesReport(mediaId);
+  }
+
   async delete(id: string, userId: string, userRole: UserRole) {
     const media = await this.prisma.mediaContent.findUnique({
       where: { id },
@@ -423,6 +594,12 @@ export class MediaService {
         return filename.split('.')[0];
       })
       .filter(Boolean);
+
+    // Images uploaded only for the home page are not assets; they go too.
+    for (const stored of [media.homeDesktopImage, media.homeMobileImage]) {
+      const home = parseStoredHomeImage(stored);
+      if (home && 'publicId' in home) publicIds.push(home.publicId);
+    }
 
     if (publicIds.length > 0) {
       await this.cloudinary.deleteMultiple(publicIds);
@@ -686,8 +863,10 @@ export class MediaService {
       likes.forEach((l) => userLikesSet.add(l.mediaContentId));
     }
 
+    const homeImages = await this.homeImagesFor(items);
     const data = items.map((item) => ({
       ...item,
+      homeImages: homeImages.get(item.id) ?? null,
       likeCount: item.likeCount ?? 0,
       commentCount: item.commentCount ?? 0,
       userHasLiked: currentUser?.id ? userLikesSet.has(item.id) : false,
@@ -950,8 +1129,10 @@ export class MediaService {
       userLikes = new Set(likes.map((l) => l.mediaContentId));
     }
 
+    const homeImages = await this.homeImagesFor(items);
     const data = items.map((item) => ({
       ...item,
+      homeImages: homeImages.get(item.id) ?? null,
       likeCount: item.likeCount ?? 0,
       commentCount: item.commentCount ?? 0,
       userHasLiked: userId ? userLikes.has(item.id) : false,
