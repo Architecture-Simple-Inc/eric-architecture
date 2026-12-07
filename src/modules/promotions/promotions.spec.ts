@@ -54,6 +54,23 @@ describe('promotion pricing', () => {
       pricingSummary(PromotionType.SHOP, PromotionPricingType.AMOUNT_OFF, 10),
     ).toBe('$10 off');
   });
+
+  it("puts the price around the admin's own words", () => {
+    const { ARCHITECTURAL } = PromotionType;
+    const { FIXED_PRICE, PERCENT_OFF, AMOUNT_OFF } = PromotionPricingType;
+    expect(
+      pricingSummary(ARCHITECTURAL, FIXED_PRICE, 5000, ' Design Services '),
+    ).toBe('Design Services for $5,000');
+    expect(
+      pricingSummary(ARCHITECTURAL, PERCENT_OFF, 15, 'Design Services'),
+    ).toBe('15% off Design Services');
+    expect(
+      pricingSummary(ARCHITECTURAL, AMOUNT_OFF, 2500, 'Design Services'),
+    ).toBe('$2,500 off Design Services');
+    expect(pricingSummary(ARCHITECTURAL, FIXED_PRICE, 5000, '  ')).toBe(
+      'Architectural Services for $5,000',
+    );
+  });
 });
 
 /** A complete, publishable architectural draft. */
