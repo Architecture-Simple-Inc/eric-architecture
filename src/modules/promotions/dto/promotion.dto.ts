@@ -68,6 +68,12 @@ export class UpdatePromotionDto {
   @Min(0)
   pricingValue?: number;
 
+  /** The offer in words; empty to word it from the pricing. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  summaryText?: string;
+
   @IsOptional()
   @IsBoolean()
   allowCodeStacking?: boolean;

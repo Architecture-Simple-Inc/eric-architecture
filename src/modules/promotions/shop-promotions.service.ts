@@ -113,7 +113,7 @@ export class ShopPromotionsService {
         title: p.title,
         pricingType: p.pricingType,
         pricingValue: value,
-        summary: pricingSummary(p.type, p.pricingType, value),
+        summary: pricingSummary(p.type, p.pricingType, value, p.summaryText),
         regularCents,
         promoCents: promotionalPriceCents(regularCents, p.pricingType, value),
         allowCodeStacking: p.allowCodeStacking,

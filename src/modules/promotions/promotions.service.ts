@@ -110,6 +110,7 @@ export class PromotionsService {
         ctaLabel: dto.ctaLabel?.trim() || DEFAULT_CTA_LABEL[dto.type],
         pricingType: dto.pricingType ?? PromotionPricingType.PERCENT_OFF,
         pricingValue: dto.pricingValue ?? 0,
+        summaryText: dto.summaryText?.trim() || null,
         allowCodeStacking: isShop ? (dto.allowCodeStacking ?? false) : false,
         limitType: dto.limitType ?? PromotionLimitType.DATE_RANGE,
         quantityLimit: dto.quantityLimit ?? null,
@@ -205,6 +206,8 @@ export class PromotionsService {
       data.ctaLabel = dto.ctaLabel!.trim() || DEFAULT_CTA_LABEL[current.type];
     if (changed('pricingType')) data.pricingType = dto.pricingType;
     if (changed('pricingValue')) data.pricingValue = dto.pricingValue;
+    if (changed('summaryText'))
+      data.summaryText = dto.summaryText?.trim() || null;
     if (changed('allowCodeStacking'))
       data.allowCodeStacking =
         current.type === PromotionType.SHOP ? dto.allowCodeStacking : false;
@@ -368,6 +371,7 @@ export class PromotionsService {
         imageCrop: src.imageCrop ?? undefined,
         pricingType: src.pricingType,
         pricingValue: src.pricingValue,
+        summaryText: src.summaryText,
         allowCodeStacking: src.allowCodeStacking,
         limitType: src.limitType,
         quantityLimit: src.quantityLimit,
@@ -778,7 +782,13 @@ export class PromotionsService {
     return {
       pricingType: row.pricingType,
       pricingValue: value,
-      summary: pricingSummary(row.type, row.pricingType, value),
+      summary: pricingSummary(
+        row.type,
+        row.pricingType,
+        value,
+        row.summaryText,
+      ),
+      summaryText: row.summaryText,
       regularPrice: regular,
       promotionalPrice:
         regular === null

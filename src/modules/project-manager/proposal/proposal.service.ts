@@ -64,7 +64,7 @@ export class ProposalService {
     private config: ConfigService,
     private mailer: MailerService,
     private notificationService: NotificationService,
-  ) { }
+  ) {}
 
   private canManage(user: User): boolean {
     return this.MANAGER_ROLES.has(user.role);
@@ -89,7 +89,7 @@ export class ProposalService {
     if (!clientUserId) {
       this.logger.warn(
         `Creating proposal without user link for request ${dto.projectRequestId} ` +
-        `(client email: ${projectRequest.email})`,
+          `(client email: ${projectRequest.email})`,
       );
       // If you want to force a linked user → uncomment:
       // throw new BadRequestException('Cannot create proposal: no registered client user linked to this request');
@@ -116,7 +116,7 @@ export class ProposalService {
     if (liveProposal) {
       throw new BadRequestException(
         `Proposal ${liveProposal.proposalNumber} has already been sent for this project. ` +
-        `Use an amendment to change its scope.`,
+          `Use an amendment to change its scope.`,
       );
     }
 
@@ -193,9 +193,11 @@ export class ProposalService {
       clientCompany: projectRequest.companyName ?? undefined,
       taxRate: dto.taxRate ?? undefined,
       paymentMethod: dto.paymentMethod,
-      paymentType: dto.paymentMethod === 'installments' || dto.paymentMethod === 'INSTALLMENT' 
-        ? 'INSTALLMENT' 
-        : 'LUMP_SUM',
+      paymentType:
+        dto.paymentMethod === 'installments' ||
+        dto.paymentMethod === 'INSTALLMENT'
+          ? 'INSTALLMENT'
+          : 'LUMP_SUM',
       paymentTerms: dto.paymentTerms,
       notes: dto.notes?.trim(),
       termsAndConditions: dto.termsAndConditions?.trim(),
@@ -224,12 +226,12 @@ export class ProposalService {
 
         user: clientUserId
           ? {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-            },
-          }
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
+            }
           : undefined,
         createdBy: {
           select: {
@@ -244,7 +246,7 @@ export class ProposalService {
 
     this.logger.log(
       `Proposal created: ${proposal.id} (${proposal.proposalNumber}) by ${user.email} ` +
-      `(for request ${dto.projectRequestId}, client: ${proposal.clientName}, userId: ${proposal.userId || 'none'})`,
+        `(for request ${dto.projectRequestId}, client: ${proposal.clientName}, userId: ${proposal.userId || 'none'})`,
     );
 
     return {
@@ -299,93 +301,96 @@ export class ProposalService {
     // The transaction covers the writes only. Emails and other slow work run
     // after it commits — holding a transaction open across an SMTP round trip
     // is what exhausts its time budget and closes it mid-flight.
-    const { updatedProposal, fullySigned } = await this.prisma.$transaction(async (tx) => {
-      // Update proposal with signature
-      const updatedProposal = await tx.proposal.update({
-        where: { id },
-        data: updateData,
-        include: {
-          services: { orderBy: { order: 'asc' } },
-          projectRequest: true,
-          user: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              avatar: true,
-            },
-          },
-          createdBy: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-            },
-          },
-        },
-      });
-
-      // Check if both signatures are present
-      const fullySigned = !!(
-        updatedProposal.ownerSignature && updatedProposal.architectSignature
-      );
-
-      if (fullySigned) {
-        // Mark proposal as accepted
-        await tx.proposal.update({
+    const { updatedProposal, fullySigned } = await this.prisma.$transaction(
+      async (tx) => {
+        // Update proposal with signature
+        const updatedProposal = await tx.proposal.update({
           where: { id },
-          data: {
-            status: ProposalStatus.ACCEPTED,
-            respondedAt: new Date(),
+          data: updateData,
+          include: {
+            services: { orderBy: { order: 'asc' } },
+            projectRequest: true,
+            user: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                avatar: true,
+              },
+            },
+            createdBy: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
+            },
           },
         });
 
-        // Auto-approve all services in this proposal
-        await tx.proposalService.updateMany({
-          where: { proposalId: id },
-          data: {
-            approvalStatus: ServiceApprovalStatus.APPROVED,
-            approvedAt: new Date(),
-          },
-        });
+        // Check if both signatures are present
+        const fullySigned = !!(
+          updatedProposal.ownerSignature && updatedProposal.architectSignature
+        );
 
-        // services are already sorted by `order`; carry that value through so the
-        // stage order in project management matches the proposal exactly.
-        // One createMany rather than a create per service — each round trip
-        // eats into the transaction's budget.
-        let fallbackOrder = 1;
-        await tx.projectStage.createMany({
-          data: updatedProposal.services.map((service) => ({
-            proposalId: updatedProposal.id,
-            // Without this the stage is invisible to the project's phase list,
-            // so it never counts toward the project's progress.
-            projectRequestId: updatedProposal.projectRequestId,
-            name: service.name,
-            description: service.description || `Service: ${service.name}`,
-            status: StageStatus.NOT_STARTED,
-            order: service.order || fallbackOrder++,
-            totalTasks: 5, // Default task count, can be updated later
-            completedTasks: 0,
-            progress: 0,
-          })),
-        });
+        if (fullySigned) {
+          // Mark proposal as accepted
+          await tx.proposal.update({
+            where: { id },
+            data: {
+              status: ProposalStatus.ACCEPTED,
+              respondedAt: new Date(),
+            },
+          });
 
-        // Update project request to ACTIVE status
-        if (updatedProposal.projectRequestId) {
-          await this.updateProjectRequestStatus(
-            tx,
-            updatedProposal.projectRequestId,
-            RequestStatus.ACTIVE,
+          // Auto-approve all services in this proposal
+          await tx.proposalService.updateMany({
+            where: { proposalId: id },
+            data: {
+              approvalStatus: ServiceApprovalStatus.APPROVED,
+              approvedAt: new Date(),
+            },
+          });
+
+          // services are already sorted by `order`; carry that value through so the
+          // stage order in project management matches the proposal exactly.
+          // One createMany rather than a create per service — each round trip
+          // eats into the transaction's budget.
+          let fallbackOrder = 1;
+          await tx.projectStage.createMany({
+            data: updatedProposal.services.map((service) => ({
+              proposalId: updatedProposal.id,
+              // Without this the stage is invisible to the project's phase list,
+              // so it never counts toward the project's progress.
+              projectRequestId: updatedProposal.projectRequestId,
+              name: service.name,
+              description: service.description || `Service: ${service.name}`,
+              status: StageStatus.NOT_STARTED,
+              order: service.order || fallbackOrder++,
+              totalTasks: 5, // Default task count, can be updated later
+              completedTasks: 0,
+              progress: 0,
+            })),
+          });
+
+          // Update project request to ACTIVE status
+          if (updatedProposal.projectRequestId) {
+            await this.updateProjectRequestStatus(
+              tx,
+              updatedProposal.projectRequestId,
+              RequestStatus.ACTIVE,
+            );
+          }
+
+          this.logger.log(
+            `Proposal ${updatedProposal.proposalNumber} fully signed and accepted. Stages created.`,
           );
         }
 
-        this.logger.log(
-          `Proposal ${updatedProposal.proposalNumber} fully signed and accepted. Stages created.`,
-        );
-      }
-
-      return { updatedProposal, fullySigned };
-    }, TX_OPTIONS);
+        return { updatedProposal, fullySigned };
+      },
+      TX_OPTIONS,
+    );
 
     if (fullySigned) {
       try {
@@ -558,8 +563,8 @@ export class ProposalService {
       proposal.userId === user.id || proposal.clientEmail === user.email;
 
     // Check if staff member of assigned team
-    const isTeamMember = proposal.projectRequest?.teams?.some(team => 
-      team.members?.some(member => member.id === user.id)
+    const isTeamMember = proposal.projectRequest?.teams?.some((team) =>
+      team.members?.some((member) => member.id === user.id),
     );
 
     if (!isManager && !isOwner && !isTeamMember) {
@@ -665,7 +670,11 @@ export class ProposalService {
   private paidServiceIds(
     services: { id: string; name: string }[],
     stages: { id: string }[],
-    payments: { stageId: string | null; stageName: string | null; paymentType: string }[],
+    payments: {
+      stageId: string | null;
+      stageName: string | null;
+      paymentType: string;
+    }[],
     isLumpSum: boolean,
   ): Set<string> {
     const paid = new Set<string>();
@@ -701,8 +710,13 @@ export class ProposalService {
     return paid;
   }
 
-  async findAll(user: User, includeApprovalStatus: boolean = true, projectRequestId?: string) {
-    const isStaff = user.role === UserRole.DRAFTER || user.role === UserRole.EMPLOYEE;
+  async findAll(
+    user: User,
+    includeApprovalStatus: boolean = true,
+    projectRequestId?: string,
+  ) {
+    const isStaff =
+      user.role === UserRole.DRAFTER || user.role === UserRole.EMPLOYEE;
     const isManager = this.canManage(user);
 
     if (!isManager && !isStaff) {
@@ -717,9 +731,11 @@ export class ProposalService {
           members: { some: { id: user.id } },
         },
       });
-      
+
       if (teams.length === 0) {
-        this.logger.warn(`Access denied for Staff ${user.id} (${user.role}) to project ${projectRequestId}. No team assignment found.`);
+        this.logger.warn(
+          `Access denied for Staff ${user.id} (${user.role}) to project ${projectRequestId}. No team assignment found.`,
+        );
         throw new ForbiddenException('Access denied to this project proposal');
       }
     }
@@ -833,7 +849,12 @@ export class ProposalService {
     // also says which phase it settled, which is what marks a service Paid.
     const paymentsByProposal = new Map<
       string,
-      { amount: number; stageId: string | null; stageName: string | null; paymentType: string }[]
+      {
+        amount: number;
+        stageId: string | null;
+        stageName: string | null;
+        paymentType: string;
+      }[]
     >();
     if (proposals.length > 0) {
       const paidRows = await this.prisma.payment.findMany({
@@ -980,8 +1001,8 @@ export class ProposalService {
       proposal.userId === user.id || proposal.clientEmail === user.email;
 
     // Check team membership
-    const isTeamMember = proposal.projectRequest?.teams?.some(team => 
-      team.members?.some(member => member.id === user.id)
+    const isTeamMember = proposal.projectRequest?.teams?.some((team) =>
+      team.members?.some((member) => member.id === user.id),
     );
 
     if (!isManager && !isOwner && !isTeamMember) {
@@ -1277,11 +1298,7 @@ export class ProposalService {
    * discount is locked once it has gone out — and kept after the promotion
    * itself ends.
    */
-  async setPromotionDiscount(
-    id: string,
-    discount: number | null,
-    user: User,
-  ) {
+  async setPromotionDiscount(id: string, discount: number | null, user: User) {
     if (!this.canManage(user)) {
       throw new ForbiddenException('Access denied');
     }
@@ -1300,6 +1317,7 @@ export class ProposalService {
                 type: true,
                 pricingType: true,
                 pricingValue: true,
+                summaryText: true,
               },
             },
           },
@@ -1358,7 +1376,7 @@ export class ProposalService {
       data: {
         promotionId: promo.id,
         promotionIdentifier: request.promotionIdentifier,
-        promotionLabel: `${promo.name} — ${pricingSummary(promo.type, promo.pricingType, Number(promo.pricingValue))}`,
+        promotionLabel: `${promo.name} — ${pricingSummary(promo.type, promo.pricingType, Number(promo.pricingValue), promo.summaryText)}`,
         promotionDiscount: amount,
       },
     });
@@ -1410,9 +1428,11 @@ export class ProposalService {
     }
 
     if (dto.paymentMethod) {
-      updateData.paymentType = dto.paymentMethod === 'installments' || dto.paymentMethod === 'INSTALLMENT'
-        ? 'INSTALLMENT'
-        : 'LUMP_SUM';
+      updateData.paymentType =
+        dto.paymentMethod === 'installments' ||
+        dto.paymentMethod === 'INSTALLMENT'
+          ? 'INSTALLMENT'
+          : 'LUMP_SUM';
     }
 
     const updated = await this.prisma.proposal.update({
@@ -1511,27 +1531,27 @@ export class ProposalService {
 
     const service = existing
       ? await this.prisma.proposalService.update({
-        where: { id: existing.id },
-        data: {
-          description: dto.description?.trim() ?? existing.description,
-          amount: dto.cost,
-          rate: dto.cost,
-          timelineWeeks: dto.timelineWeeks ?? existing.timelineWeeks,
-          order: dto.order ?? existing.order,
-        },
-      })
+          where: { id: existing.id },
+          data: {
+            description: dto.description?.trim() ?? existing.description,
+            amount: dto.cost,
+            rate: dto.cost,
+            timelineWeeks: dto.timelineWeeks ?? existing.timelineWeeks,
+            order: dto.order ?? existing.order,
+          },
+        })
       : await this.prisma.proposalService.create({
-        data: {
-          proposalId: id,
-          name,
-          description: dto.description?.trim() ?? null,
-          amount: dto.cost,
-          rate: dto.cost,
-          quantity: 1,
-          timelineWeeks: dto.timelineWeeks ?? null,
-          order: dto.order ?? maxOrder + 1,
-        },
-      });
+          data: {
+            proposalId: id,
+            name,
+            description: dto.description?.trim() ?? null,
+            amount: dto.cost,
+            rate: dto.cost,
+            quantity: 1,
+            timelineWeeks: dto.timelineWeeks ?? null,
+            order: dto.order ?? maxOrder + 1,
+          },
+        });
 
     await this.recalculateTotals(id);
 
@@ -1838,7 +1858,10 @@ export class ProposalService {
     // DRAFT is the normal path; SENT is allowed so a proposal whose email
     // failed can be re-sent instead of being stranded. Anything the client has
     // already acted on stays locked.
-    const RESENDABLE: ProposalStatus[] = [ProposalStatus.DRAFT, ProposalStatus.SENT];
+    const RESENDABLE: ProposalStatus[] = [
+      ProposalStatus.DRAFT,
+      ProposalStatus.SENT,
+    ];
     if (!RESENDABLE.includes(proposal.status)) {
       throw new BadRequestException(
         `A proposal that is ${proposal.status} can no longer be sent`,
@@ -1870,9 +1893,10 @@ export class ProposalService {
           {
             articleKey: 'amendment_article_2',
             title: 'Article 2 - Scope of Amended Services',
-            content: 'The Architect and Owner agree to the following additional or modified services as described in this Amendment Proposal.',
+            content:
+              'The Architect and Owner agree to the following additional or modified services as described in this Amendment Proposal.',
             order: 2,
-          }
+          },
         ];
       }
     } else {
@@ -1887,15 +1911,17 @@ export class ProposalService {
           {
             articleKey: 'article_1_definitions',
             title: 'Article 1 - Definitions',
-            content: 'Architect refers to Architecture Simple. Work refers to architectural services. Design Documents refers to DDs. Construction Documents refers to CDs.',
+            content:
+              'Architect refers to Architecture Simple. Work refers to architectural services. Design Documents refers to DDs. Construction Documents refers to CDs.',
             order: 1,
           },
           {
             articleKey: 'article_2_scope',
             title: 'Article 2 - Scope of Services',
-            content: 'The Architect agrees to provide services for the Project as outlined in the Proposal.',
+            content:
+              'The Architect agrees to provide services for the Project as outlined in the Proposal.',
             order: 2,
-          }
+          },
         ];
       }
     }
@@ -1907,15 +1933,18 @@ export class ProposalService {
         status: ProposalStatus.SENT,
         sentAt: new Date(),
         notes: scopeNotes ?? proposal.notes,
-        contractSections: contractSections.length > 0
-          ? contractSections.map((s) => ({
-            articleKey: s.articleKey,
-            title: s.title,
-            content: s.content,
-            order: s.order,
-          }))
-          : undefined,
-        ...(architectSignature && { architectContractSignature: architectSignature }),
+        contractSections:
+          contractSections.length > 0
+            ? contractSections.map((s) => ({
+                articleKey: s.articleKey,
+                title: s.title,
+                content: s.content,
+                order: s.order,
+              }))
+            : undefined,
+        ...(architectSignature && {
+          architectContractSignature: architectSignature,
+        }),
       },
     });
 
@@ -1945,10 +1974,10 @@ export class ProposalService {
       );
     } else {
       try {
-      await this.mailer.sendMail({
-        to: proposal.clientEmail,
-        subject: `Proposal Ready: ${proposal.projectName}`,
-        html: `
+        await this.mailer.sendMail({
+          to: proposal.clientEmail,
+          subject: `Proposal Ready: ${proposal.projectName}`,
+          html: `
           <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
             <h2 style="color: #2563eb;">New Proposal Available</h2>
             <p>Dear ${proposal.clientName || 'Client'},</p>
@@ -1976,8 +2005,8 @@ export class ProposalService {
             <p>Best regards,<br>Your Architecture Team</p>
           </div>
         `,
-        text: `Proposal for "${proposal.projectName}" is ready.\nReview & sign here: ${proposalUrl}`,
-      });
+          text: `Proposal for "${proposal.projectName}" is ready.\nReview & sign here: ${proposalUrl}`,
+        });
         emailSent = true;
       } catch (error) {
         this.logger.error(
@@ -1996,7 +2025,11 @@ export class ProposalService {
           type: 'PROPOSAL_SENT',
           title: 'Contract ready to sign',
           message: `The proposal for "${proposal.projectName}" (${proposal.proposalNumber}) is ready for your review and signature.`,
-          link: clientProjectLink(proposal.projectRequestId, 'proposals', proposal.id),
+          link: clientProjectLink(
+            proposal.projectRequestId,
+            'proposals',
+            proposal.id,
+          ),
           projectRequestId: proposal.projectRequestId,
         });
       } catch (error) {
@@ -2095,7 +2128,7 @@ export class ProposalService {
           : proposal.notes,
         // Set respondedAt when client accepts/rejects
         ...(newStatus === ProposalStatus.ACCEPTED ||
-          newStatus === ProposalStatus.REJECTED
+        newStatus === ProposalStatus.REJECTED
           ? { respondedAt: new Date() }
           : {}),
         // Set viewedAt when status changes to VIEWED
@@ -2286,9 +2319,10 @@ export class ProposalService {
             <p>Dear ${proposal.clientName},</p>
             <p>Thank you for ${statusText === 'Accepted' ? 'accepting' : 'reviewing'} our proposal for "${proposal.projectName}".</p>
             
-            ${newStatus === ProposalStatus.ACCEPTED
-              ? `<p>We're excited to start working with you! Our team will be in touch shortly with next steps.</p>`
-              : `<p>We appreciate you taking the time to review our proposal. If you have any feedback or would like to discuss alternatives, please don't hesitate to contact us.</p>`
+            ${
+              newStatus === ProposalStatus.ACCEPTED
+                ? `<p>We're excited to start working with you! Our team will be in touch shortly with next steps.</p>`
+                : `<p>We appreciate you taking the time to review our proposal. If you have any feedback or would like to discuss alternatives, please don't hesitate to contact us.</p>`
             }
             
             <div style="text-align: center; margin: 30px 0;">
@@ -2514,22 +2548,24 @@ export class ProposalService {
       throw new NotFoundException('Proposal not found');
     }
 
-
     const isClient =
       proposal.userId === user.id ||
       proposal.clientEmail === user.email ||
       proposal.clientEmail.toLowerCase() === user.email.toLowerCase() ||
-      (proposal.user && proposal.user.email.toLowerCase() === user.email.toLowerCase()) ||
-      (proposal.projectRequest && proposal.projectRequest.email.toLowerCase() === user.email.toLowerCase()) ||
+      (proposal.user &&
+        proposal.user.email.toLowerCase() === user.email.toLowerCase()) ||
+      (proposal.projectRequest &&
+        proposal.projectRequest.email.toLowerCase() ===
+          user.email.toLowerCase()) ||
       (proposal.projectRequest && proposal.projectRequest.userId === user.id);
 
     if (!isClient && !this.canManage(user)) {
       // Add detailed logging for debugging
       this.logger.warn(
         `Service approval denied for user ${user.email}. ` +
-        `Proposal userId: ${proposal.userId}, ` +
-        `clientEmail: ${proposal.clientEmail}, ` +
-        `user.id: ${user.id}`
+          `Proposal userId: ${proposal.userId}, ` +
+          `clientEmail: ${proposal.clientEmail}, ` +
+          `user.id: ${user.id}`,
       );
 
       throw new ForbiddenException(
@@ -2779,9 +2815,10 @@ export class ProposalService {
             ${rejectionReason ? `<p style="margin: 5px 0;"><strong>Reason:</strong> ${rejectionReason}</p>` : ''}
           </div>
 
-          ${isApproval
-            ? `<p>This service has been added to your proposal total.</p>`
-            : `<p>This service will not be included in your proposal. Our team will reach out to discuss alternatives.</p>`
+          ${
+            isApproval
+              ? `<p>This service has been added to your proposal total.</p>`
+              : `<p>This service will not be included in your proposal. Our team will reach out to discuss alternatives.</p>`
           }
           
           <div style="text-align: center; margin: 30px 0;">
