@@ -68,10 +68,10 @@ export class UpdatePromotionDto {
   @Min(0)
   pricingValue?: number;
 
-  /** The offer in words; empty to word it from the pricing. */
+  /** What the offer applies to ("Design Services"); the price is added to it. */
   @IsOptional()
   @IsString()
-  @MaxLength(80)
+  @MaxLength(60)
   summaryText?: string;
 
   @IsOptional()
@@ -100,6 +100,12 @@ export class UpdatePromotionDto {
   @IsString()
   @MaxLength(20000)
   termsText?: string;
+
+  /** The promotion described on the View Details card, above the terms. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(5000)
+  detailsText?: string;
 
   @IsOptional()
   @IsUUID()

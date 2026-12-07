@@ -2412,6 +2412,8 @@ model Promotion {
   // Homepage content
   title       String
   description String  @db.Text
+  /// Shown only on the View Details card and page, above the terms.
+  detailsText String? @db.Text
   ctaLabel    String
   imageUrl      String?
   imagePublicId String?
@@ -2423,8 +2425,9 @@ model Promotion {
   // Pricing
   pricingType  PromotionPricingType
   pricingValue Decimal              @db.Decimal(10, 2)
-  /// The offer in words, as written by the admin ("Architectural Services
-  /// for $5,000"). Empty: worded from the pricing.
+  /// What the offer applies to, in the admin's words ("Design Services").
+  /// The price is added around it: "Design Services for $5,000", "15% off
+  /// Design Services". Empty: "Architectural Services".
   summaryText  String?
   /// Shop only: whether discount codes may be applied on top.
   allowCodeStacking Boolean @default(false)

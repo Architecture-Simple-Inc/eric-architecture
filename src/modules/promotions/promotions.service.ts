@@ -107,6 +107,7 @@ export class PromotionsService {
         type: dto.type,
         title: dto.title?.trim() ?? '',
         description: dto.description?.trim() ?? '',
+        detailsText: dto.detailsText?.trim() || null,
         ctaLabel: dto.ctaLabel?.trim() || DEFAULT_CTA_LABEL[dto.type],
         pricingType: dto.pricingType ?? PromotionPricingType.PERCENT_OFF,
         pricingValue: dto.pricingValue ?? 0,
@@ -202,6 +203,8 @@ export class PromotionsService {
     if (changed('name')) data.name = dto.name!.trim();
     if (changed('title')) data.title = dto.title!.trim();
     if (changed('description')) data.description = dto.description!.trim();
+    if (changed('detailsText'))
+      data.detailsText = dto.detailsText?.trim() || null;
     if (changed('ctaLabel'))
       data.ctaLabel = dto.ctaLabel!.trim() || DEFAULT_CTA_LABEL[current.type];
     if (changed('pricingType')) data.pricingType = dto.pricingType;
@@ -363,6 +366,7 @@ export class PromotionsService {
         type: src.type,
         title: src.title,
         description: src.description,
+        detailsText: src.detailsText,
         ctaLabel: src.ctaLabel,
         imageUrl: src.imageUrl,
         imagePublicId: src.imagePublicId,
@@ -574,6 +578,7 @@ export class PromotionsService {
       startsAt: row.startsAt,
       endsAt:
         row.limitType === PromotionLimitType.DATE_RANGE ? row.endsAt : null,
+      detailsText: row.detailsText,
       termsText: version?.text ?? row.termsText,
       termsVersion: version?.version ?? null,
       timeZone: await this.settings.getBusinessTimezone(),
@@ -836,6 +841,7 @@ export class PromotionsService {
       startsAt: row.startsAt,
       endsAt: row.endsAt,
       termsText: row.termsText,
+      detailsText: row.detailsText,
       product: row.product
         ? {
             id: row.product.id,

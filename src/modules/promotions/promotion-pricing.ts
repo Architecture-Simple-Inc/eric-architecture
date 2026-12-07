@@ -31,26 +31,34 @@ const usd = (amount: number) =>
   })}`;
 
 /**
- * "15% off", "$2,500 off", or "$19,995" — the offer in a few words. The
- * admin's own wording (`custom`) wins when there is one.
+ * The offer in a few words. The price is always in it; the admin's own words
+ * (`subject`, e.g. "Design Services") name what it applies to:
+ *
+ *   fixed price   "Design Services for $5,000"
+ *   percent off   "15% off Design Services"
+ *   amount off    "$2,500 off Design Services"
+ *
+ * Without them: "Architectural Services for $5,000", "15% off architectural
+ * services", or for the Shop "Now $19,995" / "15% off".
  */
 export function pricingSummary(
   type: PromotionType,
   pricingType: PromotionPricingType,
   value: number,
-  custom?: string | null,
+  subject?: string | null,
 ): string {
-  if (custom?.trim()) return custom.trim();
-  const subject =
-    type === PromotionType.ARCHITECTURAL ? ' architectural services' : '';
+  const own = subject?.trim();
+  const fallback =
+    type === PromotionType.ARCHITECTURAL ? 'architectural services' : '';
   switch (pricingType) {
     case PromotionPricingType.FIXED_PRICE:
+      if (own) return `${own} for ${usd(value)}`;
       return type === PromotionType.ARCHITECTURAL
         ? `Architectural Services for ${usd(value)}`
         : `Now ${usd(value)}`;
     case PromotionPricingType.PERCENT_OFF:
-      return `${value}% off${subject}`;
+      return `${value}% off ${own || fallback}`.trim();
     case PromotionPricingType.AMOUNT_OFF:
-      return `${usd(value)} off${subject}`;
+      return `${usd(value)} off ${own || fallback}`.trim();
   }
 }
