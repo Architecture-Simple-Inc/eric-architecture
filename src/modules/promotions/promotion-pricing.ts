@@ -30,12 +30,17 @@ const usd = (amount: number) =>
     maximumFractionDigits: 2,
   })}`;
 
-/** "15% off", "$2,500 off", or "$19,995" — the offer in a few words. */
+/**
+ * "15% off", "$2,500 off", or "$19,995" — the offer in a few words. The
+ * admin's own wording (`custom`) wins when there is one.
+ */
 export function pricingSummary(
   type: PromotionType,
   pricingType: PromotionPricingType,
   value: number,
+  custom?: string | null,
 ): string {
+  if (custom?.trim()) return custom.trim();
   const subject =
     type === PromotionType.ARCHITECTURAL ? ' architectural services' : '';
   switch (pricingType) {

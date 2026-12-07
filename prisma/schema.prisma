@@ -2423,6 +2423,9 @@ model Promotion {
   // Pricing
   pricingType  PromotionPricingType
   pricingValue Decimal              @db.Decimal(10, 2)
+  /// The offer in words, as written by the admin ("Architectural Services
+  /// for $5,000"). Empty: worded from the pricing.
+  summaryText  String?
   /// Shop only: whether discount codes may be applied on top.
   allowCodeStacking Boolean @default(false)
 
